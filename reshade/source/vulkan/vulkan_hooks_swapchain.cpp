@@ -37,6 +37,14 @@ VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
 	assert(pCreateInfo != nullptr && pSwapchain != nullptr);
 
 	VkSwapchainCreateInfoKHR create_info = *pCreateInfo;
+#if defined(__APPLE__)
+	extern bool macshade_spare_drawable(VkPhysicalDevice, const VkSwapchainCreateInfoKHR &);
+	if (device_impl->_primary_graphics_queue && macshade_spare_drawable(device_impl->_physical_device, create_info))
+	{
+		create_info.minImageCount = 3;
+		reshade::log::message(reshade::log::level::info, "MacShade: requesting a third drawable for vkQuake (immediate presentation).");
+	}
+#endif
 
 	std::vector<VkFormat> format_list;
 	VkImageFormatListCreateInfo format_list_info;
@@ -431,20 +439,31 @@ void     VKAPI_CALL vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapch
 }
 
 #if defined(__APPLE__)
+#include "process_lifetime.hpp"
 extern void macshade_frame_limit();
 #endif
 
 VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
 {
 #if defined(__APPLE__)
+	if (macshade::process_exiting.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
 	macshade_frame_limit();   // MacShade: optional frame rate limit
+	if (macshade::process_exiting.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
 #endif
 	assert(pPresentInfo != nullptr);
 
 	VkPresentInfoKHR present_info = *pPresentInfo;
 
 	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(queue));
+	if (device_impl == nullptr) return VK_ERROR_DEVICE_LOST;
 	reshade::vulkan::object_data<VK_OBJECT_TYPE_QUEUE> *const queue_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_QUEUE>(queue);
+	if (queue_impl == nullptr) return VK_ERROR_DEVICE_LOST;
+#if defined(__APPLE__)
+	static const bool reported = [] {
+		reshade::log::message(reshade::log::level::info, "MACSHADE_PATH=vulkan");
+		return true;
+	}();
+#endif
 
 	const bool present_from_secondary_queue = device_impl->_primary_graphics_queue != nullptr && device_impl->_primary_graphics_queue != queue_impl;
 	if (present_from_secondary_queue)

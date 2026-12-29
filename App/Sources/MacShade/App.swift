@@ -17,10 +17,37 @@ struct MacShadeApp: App {
     }
     var body: some Scene {
         WindowGroup("MacShade") {
-            ContentView().environmentObject(store).environmentObject(launcher).environmentObject(UpdateChecker(updater.updater)).frame(minWidth: 1180, minHeight: 700)
+            ContentView().environmentObject(store).environmentObject(launcher).environmentObject(UpdateChecker(updater.updater))
+                .frame(minWidth: 1000, minHeight: 660)
         }
-        .commands { CommandGroup(after: .appInfo) { Button(L("Check for Updates …")) { updater.checkForUpdates(nil) } } }
-        Settings { SettingsView(embedded: false, showPackages: {}).environmentObject(store).environmentObject(launcher).environmentObject(UpdateChecker(updater.updater)) }
+        .defaultSize(width: 1180, height: 760)
+        .commands {
+            SettingsCommands()
+            CommandGroup(after: .appInfo) { Button(L("Check for Updates …")) { updater.checkForUpdates(nil) } }
+        }
+    }
+}
+
+/// ⌘, opens the same settings, game search and packages in the active launcher window.
+private struct ShowSettingsKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
+extension FocusedValues {
+    var showMacShadeSettings: (() -> Void)? {
+        get { self[ShowSettingsKey.self] }
+        set { self[ShowSettingsKey.self] = newValue }
+    }
+}
+
+private struct SettingsCommands: Commands {
+    @FocusedValue(\.showMacShadeSettings) private var showSettings
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button(L("Settings") + "…") { showSettings?() }
+                .keyboardShortcut(",", modifiers: .command).disabled(showSettings == nil)
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 //   MACSHADE_BASE  - directory holding ReShade.ini, presets, reshade-shaders, screenshots (per game)
 #include "version.h"
 #include "dll_log.hpp"
+#include "logging_mac.hpp"
 #include "ini_file.hpp"
 #include "addon_manager.hpp"
 #include <cstdlib>
@@ -80,7 +81,7 @@ void macshade_attach_late()
 
 	std::error_code ec;
 	const reshade::ini_file &config = reshade::global_config();
-	if (config.get("INSTALL", "Logging") || !config.has("INSTALL", "Logging"))
+	if (macshade::file_logging_enabled(config.get("INSTALL", "Logging") || !config.has("INSTALL", "Logging")))
 	{
 		std::filesystem::path log_path = config.path();
 		log_path.replace_extension(".log");
@@ -94,7 +95,7 @@ void macshade_attach_late()
 	reshade::log::message(reshade::log::level::info, "Initialized.");
 }
 
-static void macshade_detach()
+void macshade_detach()
 {
 	reshade::log::message(reshade::log::level::info, "Exiting ...");
 	reshade::log::message(reshade::log::level::info, "Finished exiting.");
@@ -105,5 +106,4 @@ static void macshade_detach()
 static struct ModuleLifetime
 {
 	ModuleLifetime() { macshade_attach_early(); }
-	~ModuleLifetime() { macshade_detach(); }
 } s_module_lifetime;

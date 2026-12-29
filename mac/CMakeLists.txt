@@ -41,12 +41,23 @@ endforeach()
 
 # ---- reshade sources ----
 file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/sources.txt RS_LIST)
-set(SRC "")
 set(SKIP source/dll_main.cpp source/dll_log.cpp source/dll_resources.cpp source/hook.cpp source/hook_manager.cpp source/runtime_update_check.cpp source/state_block.cpp)
-set(EFFECT_SRC effect_lexer.cpp effect_parser_exp.cpp effect_parser_stmt.cpp effect_preprocessor.cpp effect_symbol_table.cpp effect_expression.cpp effect_codegen_spirv.cpp effect_codegen_glsl.cpp effect_codegen_hlsl.cpp)
-foreach(f ${EFFECT_SRC})
-  list(APPEND SRC ${RS}/source/${f})
-endforeach()
+# Share the FX compiler with the build-time catalog without loading the injected layer.
+set(FX_SRC effect_lexer.cpp effect_parser_exp.cpp effect_parser_stmt.cpp effect_preprocessor.cpp effect_symbol_table.cpp effect_expression.cpp effect_codegen_spirv.cpp)
+list(TRANSFORM FX_SRC PREPEND "${RS}/source/")
+add_library(rs_fx OBJECT ${FX_SRC})
+# A background compilation may still be reading static lexer/parser tables
+# when the host exits. This affects only the shared objects, not CLI code.
+target_compile_options(rs_fx PRIVATE -fno-c++-static-destructors)
+set_target_properties(rs_fx PROPERTIES CXX_VISIBILITY_PRESET hidden)
+target_include_directories(rs_fx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/compat ${RS}/source ${RS}/include ${RS}/deps ${RS}/deps/utfcpp/source ${RS}/deps/spirv/include/spirv/unified1)
+target_compile_definitions(rs_fx PUBLIC NDEBUG UTF_CPP_CPLUSPLUS=201703L)
+target_compile_options(rs_fx PUBLIC -fdeclspec "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/compat/mac_compat.h")
+add_executable(macshade_catalog tools/catalog.mm)
+target_link_libraries(macshade_catalog PRIVATE rs_fx "-framework Foundation")
+target_compile_options(macshade_catalog PRIVATE -fobjc-arc)
+
+set(SRC ${RS}/source/effect_codegen_glsl.cpp ${RS}/source/effect_codegen_hlsl.cpp)
 foreach(f ${RS_LIST})
   if(NOT f IN_LIST SKIP)
     list(APPEND SRC ${RS}/${f})
@@ -61,10 +72,15 @@ set(PLATFORM_REST platform/dll_log_mac.cpp platform/frame_limit_mac.cpp platform
 add_library(rs_objs OBJECT ${PLATFORM_COMMON} ${SRC} ${PLATFORM_REST} platform/late_init_mac.cpp)
 
 # injected with DYLD_INSERT_LIBRARIES: emulates the Vulkan loader, interposes MoltenVK
-add_library(macshade SHARED platform/vk_loader_emulation.cpp platform/vk_bridge_mac.cpp platform/gl_bridge_mac.mm platform/metal_bridge_mac.mm platform/capture_filter_mac.mm $<TARGET_OBJECTS:rs_objs>)
+add_library(macshade SHARED platform/vk_loader_emulation.cpp platform/vk_bridge_mac.cpp platform/gl_bridge_mac.mm platform/metal_bridge_mac.mm platform/capture_filter_mac.mm $<TARGET_OBJECTS:rs_fx> $<TARGET_OBJECTS:rs_objs>)
 set_target_properties(rs_objs macshade PROPERTIES CXX_VISIBILITY_PRESET hidden)
 set_target_properties(macshade PROPERTIES PREFIX "lib" OUTPUT_NAME "macshade")
 foreach(t rs_objs macshade)
+  # A host can exit() while a presentation worker still uses ReShade's device
+  # tables, add-ons and caches (vkQuake). Keep this process-resident library's
+  # static state alive until process reclamation. Explicit resource destruction
+  # on device/swapchain teardown is unaffected. Do not apply to the CLI tools.
+  target_compile_options(${t} PRIVATE -fno-c++-static-destructors)
   target_include_directories(${t} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/compat ${CMAKE_CURRENT_SOURCE_DIR}/platform ${RS}/res ${RS}/source ${RS}/source/vulkan ${RS}/include ${RS}/deps ${RS}/deps/utfcpp/source ${RS}/deps/vma/include ${RS}/deps/spirv/include/spirv/unified1 ${RS}/examples ${VKH})
   target_compile_definitions(${t} PRIVATE RESHADE_GUI=1 RESHADE_ADDON=2 RESHADE_LOCALIZATION=1 RESHADE_API_LIBRARY_EXPORT vkGetInstanceProcAddr=rs_vkGetInstanceProcAddr vkGetDeviceProcAddr=rs_vkGetDeviceProcAddr _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS NDEBUG

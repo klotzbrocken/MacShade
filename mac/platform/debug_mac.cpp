@@ -1,4 +1,5 @@
 // Debug aid: MACSHADE_CRASH_TRACE (below).
+#include "logging_mac.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <execinfo.h>
@@ -36,7 +37,7 @@ static void install_crash_handler(int sig)
 
 static int my_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
 {
-	static const bool trace = std::getenv("MACSHADE_CRASH_TRACE") != nullptr;
+	static const bool trace = std::getenv("MACSHADE_CRASH_TRACE") != nullptr && macshade::allow_diagnostic_output();
 	if (trace && (sig == SIGSEGV || sig == SIGBUS) && act != nullptr)
 	{
 		if (old) { if (s_game_has_action[sig]) *old = s_game_actions[sig]; else memset(old, 0, sizeof(*old)); }
@@ -49,6 +50,6 @@ INTERPOSE(my_sigaction, sigaction);
 
 __attribute__((constructor)) static void init_crash_trace()
 {
-	if (!std::getenv("MACSHADE_CRASH_TRACE")) return;
+	if (!std::getenv("MACSHADE_CRASH_TRACE") || !macshade::allow_diagnostic_output()) return;
 	install_crash_handler(SIGSEGV); install_crash_handler(SIGBUS);
 }

@@ -73,14 +73,18 @@ struct PackagesView: View {
     private func run(_ name: String, _ work: @escaping () async throws -> Void) {
         busy.insert(name); message = nil
         Task {
-            do { try await work(); message = L("“%@” was installed.", name) } catch { message = L("Error with “%@”: %@", name, "\(error)") }
+            do { try await work(); NotificationCenter.default.post(name: .effectsChanged, object: nil); message = L("“%@” was installed.", name) } catch { message = L("Error with “%@”: %@", name, "\(error)") }
             busy.remove(name); installedTick += 1
         }
     }
 
     private func remove(_ p: EffectPackage) {
-        try? FileManager.default.removeItem(at: Paths.collections.appendingPathComponent(PackageManager.folderName(p.name)))
-        installedTick += 1; message = L("“%@” was removed.", p.name)
+        do {
+            try FileManager.default.trashItem(at: Paths.collections.appendingPathComponent(PackageManager.folderName(p.name)), resultingItemURL: nil)
+            installedTick += 1
+            message = L("“%@” was removed.", p.name)
+            NotificationCenter.default.post(name: .effectsChanged, object: nil)
+        } catch { message = L("Error with “%@”: %@", p.name, error.localizedDescription) }
     }
 
     private func importLocal() {

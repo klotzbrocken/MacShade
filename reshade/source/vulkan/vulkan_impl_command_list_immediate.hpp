@@ -26,6 +26,22 @@ namespace reshade::vulkan
 
 		bool flush(VkSubmitInfo *wait_semaphore_info);
 
+#ifdef __APPLE__
+		// MacShade owns a private, serialized queue. Borrow this submission's fence
+		// until the next flush, leaving rotation and fence ownership unchanged.
+		bool flush_with_fence(VkFence &submitted)
+		{
+			submitted = VK_NULL_HANDLE;
+			const VkFence current = _has_commands ? _cmd_fences[_cmd_index] : VK_NULL_HANDLE;
+			VkSubmitInfo empty { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+			if (!flush(&empty))
+				return false;
+
+			submitted = current;
+			return true;
+		}
+#endif
+
 	private:
 		const VkQueue _parent_queue;
 

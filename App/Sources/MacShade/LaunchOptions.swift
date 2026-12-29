@@ -3,6 +3,7 @@ import SwiftUI
 
 /// A ready-made start parameter for a game. `verified`: the option really occurs in the game's program (checked with `strings`); the others are common for the engine.
 struct LaunchSuggestion: Identifiable {
+    enum DisplayMode: Hashable { case automatic, window, borderless, fullscreen }
     enum Kind { case plain, folder(flag: String), file(flag: String) }
     var id: String { title }
     var title: String
@@ -10,16 +11,18 @@ struct LaunchSuggestion: Identifiable {
     var kind = Kind.plain
     var prepend = false     // must be the first argument (e.g. an Unreal map URL)
     var verified = true
+    var display: DisplayMode?
 }
 
 enum LaunchOptions {
     /// Suggestions for the games MacShade knows, by engine; matched on the game's name.
-    static func suggestions(for game: Game) -> [LaunchSuggestion] {
-        let n = game.name.lowercased()
+    static func suggestions(for game: Game, desktop: CGSize? = NSScreen.screens.first?.frame.size) -> [LaunchSuggestion] {
+        let app = URL(fileURLWithPath: game.sourcePath).deletingPathExtension().lastPathComponent.lowercased()
+        let n = ["vkquake", "ioquake3", "quake3e", "quetoo", "raze", "uzdoom"].contains(app) ? app : game.name.lowercased()
         if n.contains("quake3") || n.contains("quake iii") || n.contains("quake 3") {   // ioquake3 / Quake3e (cvar names from the Quake3e source)
             return [
-                .init(title: "Windowed 1280×800", arguments: "+set r_fullscreen 0 +set r_mode -1 +set r_customwidth 1280 +set r_customheight 800"),
-                .init(title: "Fullscreen at desktop resolution", arguments: "+set r_fullscreen 1 +set r_mode -2 +set r_modeFullscreen -2", verified: false),
+                .init(title: "Windowed 1280×800", arguments: "+set r_fullscreen 0 +set r_mode -1 +set r_customwidth 1280 +set r_customheight 800", display: .window),
+                .init(title: "Fullscreen at desktop resolution", arguments: "+set in_nograb 0 +set r_fullscreen 1 +set r_mode -2 +set r_modeFullscreen -2", display: .fullscreen),
                 .init(title: "MSAA 4×", arguments: "+set r_fbo 1 +set r_ext_multisample 4"),
                 .init(title: "HDR and bloom", arguments: "+set r_fbo 1 +set r_hdr 1 +set r_bloom 1"),
                 .init(title: "Anisotropic filtering 16×", arguments: "+set r_ext_texture_filter_anisotropic 1 +set r_ext_max_anisotropy 16"),
@@ -32,8 +35,8 @@ enum LaunchOptions {
         if n.contains("vkquake") || (n.contains("quake") && !n.contains("quake 2") && !n.contains("quake ii") && !n.contains("quake 3") && !n.contains("quake3")) {
             return [
                 .init(title: "Game data folder …", kind: .folder(flag: "-basedir")),
-                .init(title: "Windowed", arguments: "-window"),
-                .init(title: "Fullscreen", arguments: "-fullscreen"),
+                .init(title: "Windowed", arguments: "-window", display: .window),
+                .init(title: "Fullscreen", arguments: n.contains("vkquake") ? "-current -fullscreen" : "-fullscreen", display: .fullscreen),
                 .init(title: "Resolution 1920×1080", arguments: "-width 1920 -height 1080"),
                 .init(title: "Resolution 2560×1440", arguments: "-width 2560 -height 1440"),
                 .init(title: "No sound", arguments: "-nosound"),
@@ -48,7 +51,8 @@ enum LaunchOptions {
         }
         if n.contains("doom") || n.contains("raze") {
             return [
-                .init(title: "IWAD file …", kind: .file(flag: "-iwad")),
+                n.contains("raze") ? .init(title: "Game data file …", kind: .file(flag: "-gamegrp"))
+                    : .init(title: "IWAD file …", kind: .file(flag: "-iwad")),
                 .init(title: "Add a mod file …", kind: .file(flag: "-file")),
                 .init(title: "Resolution 1920×1080", arguments: "-width 1920 -height 1080"),
                 .init(title: "Start on map 1", arguments: "-warp 1"),
@@ -67,8 +71,8 @@ enum LaunchOptions {
             return [
                 .init(title: "Colosseum deathmatch with bots (q2dm1)", arguments: "+set game colosseum +set maxclients 32 +exec configs/dm.cfg +map q2dm1"),
                 .init(title: "OpenGL 1.x renderer", arguments: "+set vid_renderer gl1"),
-                .init(title: "Windowed", arguments: "+set vid_fullscreen 0"),
-                .init(title: "Fullscreen at desktop resolution", arguments: "+set vid_fullscreen 2 +set r_mode -2"),
+                .init(title: "Windowed", arguments: "+set vid_fullscreen 0", display: .window),
+                .init(title: "Fullscreen at desktop resolution", arguments: "+set vid_fullscreen 2 +set r_mode -2", display: .fullscreen),
                 .init(title: "Weapons stay", arguments: "+set dmflags 4"),
                 .init(title: "Show FPS", arguments: "+set cl_showfps 1"),
                 .init(title: "VSync on", arguments: "+set r_vsync 1"),
@@ -83,11 +87,19 @@ enum LaunchOptions {
             ]
         }
         if n.contains("quetoo") {
+            // SDL takes the desktop dimensions in points. The actual drawable can
+            // be twice as large on Retina. Borderless mode can leave the Dock visible.
+            var exclusive = "+set r_fullscreen 2"
+            if let desktop, desktop.width > 0, desktop.height > 0 {
+                exclusive += " +set r_windowWidth \(Int(desktop.width)) +set r_windowHeight \(Int(desktop.height))"
+            }
             return [
-                .init(title: "Windowed", arguments: "+set r_fullscreen 0"),
-                .init(title: "Fullscreen", arguments: "+set r_fullscreen 1"),
+                .init(title: "Windowed", arguments: "+set r_fullscreen 0", display: .window),
+                .init(title: "Borderless window", arguments: "+set r_fullscreen 1", display: .borderless),
+                .init(title: "Exclusive fullscreen", arguments: exclusive, display: .fullscreen),
                 .init(title: "Window 1920×1080", arguments: "+set r_windowWidth 1920 +set r_windowHeight 1080"),
                 .init(title: "Without vsync", arguments: "+set r_swapInterval 0"),
+                .init(title: "Disable in-game FPS limit", arguments: "+set cl_maxFps -1"),
                 .init(title: "Anisotropic filtering 16×", arguments: "+set r_anisotropy 16"),
                 .init(title: "Sound off", arguments: "+set s_volume 0"),
             ]
@@ -109,7 +121,48 @@ enum LaunchOptions {
     }
 
     /// Splits like the launcher does, and joins again with quotes where needed.
-    static func join(_ tokens: [String]) -> String { tokens.map { $0.contains(" ") || $0.contains("][") ? "\"\($0)\"" : $0 }.joined(separator: " ") }
+    static func join(_ tokens: [String]) -> String {
+        tokens.map { word in
+            guard word.isEmpty || word.contains("][") || word.contains(where: { $0.isWhitespace || $0 == "'" || $0 == "\"" }) else { return word }
+            // A literal double quote is a single-quoted segment between two double-quoted segments.
+            return "\"" + word.replacingOccurrences(of: "\"", with: "\"'\"'\"") + "\""
+        }.joined(separator: " ")
+    }
+
+    static func displayMode(_ options: [LaunchSuggestion], arguments: String) -> LaunchSuggestion.DisplayMode {
+        let tokens = splitArguments(arguments)
+        let modes = options.compactMap(\.display)
+        for i in tokens.indices.reversed() {
+            if GameArguments.vkWindow.contains(tokens[i]) { return .window }
+            if GameArguments.vkFull.contains(tokens[i]) || tokens[i] == "-current" { return .fullscreen }
+            guard isSet(tokens[i]), i + 2 < tokens.count else { continue }
+            let key = tokens[i + 1].lowercased()
+            guard key == "r_fullscreen" || key == "vid_fullscreen" else { continue }
+            if tokens[i + 2] == "0" { return .window }
+            if modes.contains(.borderless) && tokens[i + 2] == "1" { return .borderless }
+            return .fullscreen
+        }
+        return .automatic
+    }
+
+    private static func isSet(_ token: String) -> Bool {
+        ["+set", "+seta"].contains(token.lowercased())
+    }
+
+    private static func removeAssignments(_ keys: Set<String>, from tokens: inout [String]) {
+        for i in tokens.indices.reversed() where isSet(tokens[i]) {
+            guard i + 1 < tokens.count, keys.contains(tokens[i + 1].lowercased()) else { continue }
+            let hasValue = i + 2 < tokens.count && !tokens[i + 2].hasPrefix("+") && !tokens[i + 2].hasPrefix("-Apple")
+            tokens.removeSubrange(i..<(i + (hasValue ? 3 : 2)))
+        }
+    }
+
+    static func resetDisplay(_ arguments: String) -> String {
+        var tokens = splitArguments(arguments)
+        tokens.removeAll { GameArguments.vkDisplayFlags.contains($0) }
+        removeAssignments(["vid_fullscreen", "r_fullscreen"], from: &tokens)
+        return join(tokens)
+    }
 
     /// Adds `arguments` (replacing a value-taking flag that is already there, ignoring exact duplicates).
     static func adding(_ suggestion: LaunchSuggestion, value: String? = nil, to current: String) -> String {
@@ -118,20 +171,40 @@ enum LaunchOptions {
         switch suggestion.kind {
         case .folder(let flag), .file(let flag):
             guard let value else { return current }
-            if let i = tokens.firstIndex(of: flag) { tokens.remove(at: i); if i < tokens.count { tokens.remove(at: i) } }
+            removeFlag(flag, in: &tokens)
+            if flag == "-gamegrp" { removeFlag("-iwad", in: &tokens) }
             new = [flag, value]
         case .plain:
             // the same flags again would only repeat what is there; a flag with a value (+set name value) replaces the old value
-            if new.first == "+set", new.count >= 3, let i = tokens.indices.first(where: { tokens[$0] == "+set" && $0 + 1 < tokens.count && tokens[$0 + 1] == new[1] }) { tokens.removeSubrange(i...min(i + 2, tokens.count - 1)) }
+            if new.contains("-fullscreen") || new.contains("-window") || new == ["-current"] {
+                tokens.removeAll { GameArguments.vkDisplayFlags.contains($0) }
+                if new.contains("-current") {
+                    for flag in ["-width", "-height", "-refreshrate"] { removeFlag(flag, in: &tokens) }
+                }
+            } else if new.first == "+set", new.count >= 3 {
+                // Multi-setting suggestions must replace every matching assignment.
+                // Work backwards so removal leaves preceding indices intact.
+                let keys = Set(new.indices.compactMap { i in
+                    new[i] == "+set" && i + 2 < new.count ? new[i + 1].lowercased() : nil
+                })
+                removeAssignments(keys, from: &tokens)
+            }
             else if new.count == 1, tokens.contains(new[0]) { return current }
-            else if new.first == "-width" || new.first == "-height" { removeFlag("-width", in: &tokens); removeFlag("-height", in: &tokens) }
+            else if new.first == "-width" || new.first == "-height" {
+                tokens.removeAll { $0 == "-current" }
+                removeFlag("-width", in: &tokens)
+                removeFlag("-height", in: &tokens)
+            }
         }
         tokens = suggestion.prepend ? new + tokens : tokens + new
         return join(tokens)
     }
 
     private static func removeFlag(_ flag: String, in tokens: inout [String]) {
-        if let i = tokens.firstIndex(of: flag) { tokens.remove(at: i); if i < tokens.count { tokens.remove(at: i) } }
+        for i in tokens.indices.reversed() where tokens[i] == flag {
+            tokens.remove(at: i)
+            if i < tokens.count, !tokens[i].hasPrefix("-"), !tokens[i].hasPrefix("+") { tokens.remove(at: i) }
+        }
     }
 }
 

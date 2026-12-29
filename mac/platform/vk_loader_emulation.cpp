@@ -13,6 +13,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
+#include "logging_mac.hpp"
 #include <dlfcn.h>
 #include <cstring>
 #include <cstdio>
@@ -35,7 +36,7 @@ static std::once_flag s_mvk_once;
 bool g_app_uses_vulkan = false;
 static thread_local bool t_creating_for_bridge = false;
 
-static bool trace_enabled() { static const bool on = std::getenv("MACSHADE_TRACE") != nullptr; return on; }
+static bool trace_enabled() { static const bool on = std::getenv("MACSHADE_TRACE") != nullptr && macshade::allow_diagnostic_output(); return on; }
 
 #define INTERPOSE(replacement, replacee) \
 	__attribute__((used)) static struct { const void *r; const void *o; } _interpose_##replacee \
@@ -50,7 +51,7 @@ static void ensure_mvk()
 		if (mvk_gipa == nullptr)   // a real loader (libvulkan) hands MoltenVK out lazily: load our own copy, the app is then served through the emulated loader
 			if (const char *path = std::getenv("MACSHADE_MOLTENVK"))
 				if (void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL)) mvk_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(h, "vk_icdGetInstanceProcAddr"));
-		if (mvk_gipa == nullptr) std::fprintf(stderr, "[macshade] could not find the Vulkan driver (vk_icdGetInstanceProcAddr)\n");
+		if (mvk_gipa == nullptr && macshade::allow_diagnostic_output()) std::fprintf(stderr, "[macshade] could not find the Vulkan driver (vk_icdGetInstanceProcAddr)\n");
 	});
 }
 
@@ -78,6 +79,32 @@ static PFN_vkVoidFunction mvk_device_proc(VkDevice device, const char *name)
 static void *new_dispatch_key() { return new uintptr_t(0x5253); }
 static void stamp(void *handle, void *key) { if (handle) *reinterpret_cast<void **>(handle) = key; }
 static void *key_of(const void *handle) { return *reinterpret_cast<void *const *>(handle); }
+
+// In vkQuake's unsynchronised two-image mode the compositor can hold the
+// second drawable for a refresh while the first one is being rendered.
+// Only request the spare image on the tested path, without changing VSync,
+// image format or extent. Never touch the private bridge swapchains.
+bool macshade_spare_drawable(VkPhysicalDevice physical, const VkSwapchainCreateInfoKHR &info)
+{
+	if (!g_app_uses_vulkan || !physical || !mvk_gipa || !info.surface ||
+		info.minImageCount != 2 || info.presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR ||
+		info.imageArrayLayers != 1 || info.flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR ||
+		std::getenv("MACSHADE_KEEP_IMAGE_COUNT") || std::getenv("MACSHADE_FPS_LIMIT"))
+		return false;
+	const char *program = getprogname();
+	if (!program || strcasecmp(program, "vkquake") != 0) return false;
+	const VkInstance instance = instance_for_key(key_of(physical));
+	if (instance == VK_NULL_HANDLE) return false;
+	const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(mvk_gipa(instance, "vkGetPhysicalDeviceProperties"));
+	const auto capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(mvk_gipa(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+	if (!properties || !capabilities) return false;
+	VkPhysicalDeviceProperties gpu = {};
+	properties(physical, &gpu);
+	if (std::strcmp(gpu.deviceName, "Apple M5") != 0) return false;
+	VkSurfaceCapabilitiesKHR caps = {};
+	return capabilities(physical, info.surface, &caps) == VK_SUCCESS &&
+		caps.minImageCount <= 3 && (caps.maxImageCount == 0 || caps.maxImageCount >= 3);
+}
 
 // ---------- "terminators": the end of the layer chain, where the loader would stamp objects ----------
 static VkResult VKAPI_CALL term_CreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *out)
@@ -258,7 +285,7 @@ __attribute__((constructor)) static void init_stub_slots()
 	for (const StubEntry &e : s_stubs)
 	{
 		*e.slot = resolve_stub_target(e.name);
-		if (*e.slot == nullptr) std::fprintf(stderr, "[macshade] no target for interposed function %s\n", e.name);
+		if (*e.slot == nullptr && macshade::allow_diagnostic_output()) std::fprintf(stderr, "[macshade] no target for interposed function %s\n", e.name);
 	}
 }
 

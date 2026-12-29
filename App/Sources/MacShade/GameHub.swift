@@ -105,6 +105,7 @@ struct HubOffer: Identifiable {
 struct GameHubView: View {
     @EnvironmentObject var store: Store
     var addGame: () -> Void
+    var addInstalled: (URL) -> Void
     @State private var apps: [URL] = []
 
     private func norm(_ s: String) -> String { s.lowercased().replacingOccurrences(of: ".app", with: "") }
@@ -141,7 +142,7 @@ struct GameHubView: View {
                             Spacer(minLength: 12)
                             VStack(alignment: .trailing, spacing: 8) {
                                 if !inList(p), let app = onDisk(p) {
-                                    Button { _ = store.add(appURL: app) } label: { Label("Add to MacShade", systemImage: "plus.circle") }.buttonStyle(SoftButton(tint: Theme.accent))
+                                    Button { addInstalled(app) } label: { Label("Add to MacShade", systemImage: "plus.circle") }.buttonStyle(SoftButton(tint: Theme.accent))
                                 } else if p.repo != nil && !inList(p) {
                                     Button { Task { await installer.prepare(p) } } label: {
                                         if installer.busy == p.id { ProgressView().controlSize(.small) } else { Label("Download", systemImage: "arrow.down.circle") }

@@ -31,12 +31,12 @@ packaged as a library that is injected into games, plus a SwiftUI launcher app t
 | OpenGL (e.g. UT2004, UT99, ioquake3) | Bridge: frame → IOSurface → ReShade on a private Vulkan device → back | experimental |
 | Metal (e.g. Quetoo / SDL_GPU) | Same bridge, tapped at `presentDrawable:` | experimental |
 
-**Screen filter mode (opt-in, per game, off by default):** for games MacShade cannot hook at all (Metal titles from the Mac App Store, copy-protected or hardened games, Intel-only games under Rosetta) there is a second way. The game starts completely unchanged (no copy, no injection). A helper (`MacShadeFilter`) captures the game window with ScreenCaptureKit, runs every frame through the same ReShade bridge and shows the result in a borderless window right above the game; mouse input passes through. The ReShade menu and the effect toggle are opened with global hotkeys. Costs one or two frames of delay, has no depth buffer and needs the Screen Recording permission (requested when you switch the option on). Works with windows, macOS full screen and borderless full-screen windows; exclusive full screen is untested. The menu, effects and screenshot keys are system-wide hotkeys that are only active while the game is in front. With the effects switched off the filter stops capturing and the game runs unfiltered. Enable it under *Advanced* of a game.
+**Screen filter mode (opt-in, per game, off by default):** for games MacShade cannot hook at all (Metal titles from the Mac App Store, copy-protected or hardened games, Intel-only games under Rosetta) there is a second way. The game starts completely unchanged (no copy, no injection). A helper (`MacShadeFilter`) captures the game window with ScreenCaptureKit, runs every frame through the same ReShade bridge and shows the result in a borderless window right above the game; mouse input passes through. The ReShade menu and the effect toggle are opened with global hotkeys. Costs one or two frames of delay, has no depth buffer and needs the Screen Recording permission (requested when you switch the option on). Works with windows, macOS full screen and borderless full-screen windows; exclusive full screen is untested. The menu, effects and screenshot keys are system-wide hotkeys that are only active while the game is in front. With the effects switched off the filter stops capturing and the game runs unfiltered. Select *Screen filter* under *Start & performance*. Its buffering switch is independent of the OpenGL and Metal switches. Capture defaults to original resolution.
 
-**Not supported:** Windows games through Wine/CrossOver/Whisky (Direct3D), x86_64-only or 32-bit games, games with a *statically linked* MoltenVK (e.g. Raze), VR.
+**Direct launch limitations.** Direct injection requires an arm64 game and a supported graphics path. For Intel games running under Rosetta or statically linked MoltenVK, try the screen filter. Direct3D, 32-bit games and VR remain unsupported.
 
 **How do I know whether a game works?** When you add a game, the launcher inspects its executable (architectures, linked graphics libraries) and shows the graphics path or why it cannot work.
-That is only a prediction. The proof is starting the game: the log tab shows `Initializing ReShade …` and the path used, and the overlay opens with your overlay key.
+That is only a prediction. The status bar shows the graphics path and effect status once the game starts. A first Metal present call alone does not confirm that effects are active.
 `work/check_games.sh` starts every game in the list and writes a report (`GAMES.md`).
 
 Vulkan games that load their functions through the instance (volk-style) or ask the loader for `VK_KHR_portability_enumeration` work too: MacShade emulates those parts of the Vulkan loader. For such a game put MoltenVK in place of its `libvulkan.1.dylib`.
@@ -47,14 +47,29 @@ Tested so far: vkQuake, UZDoom (Vulkan), UT2004, UT99, Quake II (Yamagi, gl1 ren
 
 1. Build or download `MacShade.app` and start it.
 2. Add a game (`.app`) with **+**, drag & drop, or **Find games**.
-3. Choose a look on the **Look** tab, then press **Start with ReShade**.
-4. In the game, press the overlay key (default `Home`, i.e. Fn + ←) to open the ReShade overlay. Tutorial on first start.
-5. Your own effects: put a folder with `Shaders/` and `Textures/` into `~/Library/Application Support/MacShade/Collections/` (or use *Settings → Import shaders*).
+3. Select a look by clicking its row. Open the right sidebar to change the launch mode, frame limit, effect order or MacLook strength. The first edit to a built-in look creates a personal copy. Use the arrows or drag effects to reorder them. Undo is available until you switch looks or launch the game.
+4. Choose **Start with ReShade** or **Start with screen filter**. **Start without effects** opens the original game.
+5. In the game, press the overlay key (default `Home`, i.e. Fn + ←) to open the ReShade overlay. Toggle effects in the same scene with the configured comparison key (default End, Fn + →).
+6. Your own effects: put a folder with `Shaders/` and `Textures/` into `~/Library/Application Support/MacShade/Collections/` (or use *Settings → Effect packages*).
    Per game, configuration, presets, log and screenshots live in `~/Library/Application Support/MacShade/Instances/<id>/`.
+
+Removing a game from the list keeps its files. Adding the same path again offers to reuse the saved profile. Uninstall only moves explicitly selected items to the Trash. Launch arguments never supply deletion targets.
+
+### Reporting a problem
+
+1. Select the affected game and enable **Diagnostic logging** under **Start & performance**. The switch is off by default, including for existing profiles.
+2. Launch with ReShade or the screen filter, reproduce the problem, then quit the game. With the screen filter, the recorded process is the filter helper. **Start without effects** opens the original game outside this recording flow.
+3. Choose **Review report**. Check the recipient, subject and diagnostic summary, then add a short note if you like. **Open email draft** opens your default email app. Send the message there yourself. **Copy report** works even if no email client is configured.
+
+The draft includes the game title, versions, supported Apple GPU name, mode, frame limit, effect status, elapsed time, exit reason and selected events. It excludes raw logs, file paths and launch arguments. Review custom profile names and any notes before sharing.
+
+Full logs may contain private data. They stay local. **Advanced → Log** shows the current recorded run and offers **Show in Finder**. Under `~/Library/Application Support/MacShade`, the game or helper log and latest report are in `Logs/<id>.log` and `Logs/<id>.json`. ReShade writes to `Instances/<id>/ReShade.log` and keeps one previous log. Turning off recording preserves these files and the dated report. Future unrecorded launches only update live status in memory.
+
+For release builds, set `MACSHADE_SUPPORT_EMAIL` or put a single support address in the ignored file `App/.support-email` before running `App/build_app.sh`. The address is visible in the signed app. Builds without a valid address offer **Copy report** only.
 
 ### Presets and costs
 
-Measured on an Apple Silicon Mac, per frame of ReShade work (OpenGL bridge, UT2004 at about 2048×1280; larger windows cost more):
+Historical measurements before these changes, per frame of ReShade work on Apple Silicon (OpenGL bridge, UT2004 at about 2048×1280; larger windows cost more):
 
 | Preset | What it does | Cost |
 |---|---|---|
@@ -64,7 +79,19 @@ Measured on an Apple Silicon Mac, per frame of ReShade work (OpenGL bridge, UT20
 | *<Game>-Max* | prod80 colour + bloom + Smart Sharp | ~8–16 ms |
 | *<Game>-Retro* | pale colours, vignette, CRT scanlines | ~5–9 ms |
 
-Every full-screen pass costs real time on the GPU, so more effects mean fewer FPS. The launcher's default look is deliberately a single full-resolution pass.
+The built-in *Sharp-Only* look normally omits the three reduced-resolution bloom passes. On the base Apple M5, uncapped ioquake3 with the OpenGL pipeline ran faster with the original four passes. MacShade uses that path only for the unedited template in this configuration and shows the actual pass count. Setting a MacShade FPS limit selects the lower GPU-time variant. Five *Mix* presets skip the four MacLook neighbor reads because CAS already supplies sharpening. Choose *Enable all MacLook controls* under *Intensity* to restore the full shader in your personal copy. The default look and Max quality settings stay unchanged.
+
+The build generates Techniques.json from the packaged shaders at 3840 × 2160 with default definitions. Full-resolution pass counts and depth bindings describe shader work. Actual GPU time depends on the device, resolution, settings and game. Additional user shaders are discovered without estimating their pass counts.
+
+### Fullscreen and frame pacing
+
+* For vkQuake, choose *Display mode → Fullscreen*. This uses the current display mode and replaces conflicting window flags. Profiles with just `-fullscreen` get the same behavior on the next launch.
+* For ioquake3, leave `baseq3` next to the original app. If it contains a readable `pak0.pk3`, MacShade passes that parent directory to the game copy without changing a custom `fs_basepath`. The desktop fullscreen option sets both resolution variables.
+* For Duke Nukem 3D, *Find games* pairs Raze with `DUKE3D.GRP` in a scanned folder or Raze's configured search directories. Select *Duke Nukem 3D (Raze)* in the screen filter group. Quit any other Raze game first. Use the screen filter with Screen Recording permission or start without effects.
+* On the base Apple M5, Unreal 227 with Metal delivered steadier frame intervals with a 120 FPS limit. The performance settings offer a shortcut to try this. Existing limits stay unchanged.
+* For Quetoo, choose *Exclusive fullscreen* to use the whole screen. *Disable in-game FPS limit* is a separate launch option. Neither option changes VSync.
+* On the base M5, vkQuake in immediate presentation mode without a MacShade FPS limit requests a third drawable when the surface supports it. At 2940 × 1912 this costs about 21.4 MiB for the extra BGRA8 image and may queue one more frame. Set `MACSHADE_KEEP_IMAGE_COUNT=1` for the original count.
+* The synchronous Metal path presents the current frame with its final copy. Set `MACSHADE_LEGACY_METAL_SYNC=1` to compare with the previous synchronization path.
 
 ## Building
 
@@ -81,11 +108,21 @@ git clone --depth 1 https://github.com/CeeJayDK/SweetFX
 cd ..
 
 # 2. the injected library
-cd mac && mkdir -p build && cd build && cmake .. && make -j10      # libmacshade.dylib
+python3 -m venv mac/build/venv
+mac/build/venv/bin/pip install -r reshade/deps/glad/requirements.txt
+mac/build/venv/bin/python mac/generate_glad.py
+cmake -S mac -B mac/build
+cmake --build mac/build --parallel 10
 
 # 3. the launcher app (bundles the dylib, MoltenVK and the effect collections)
-cd ../../App && ./build_app.sh                                      # MacShade.app
+cd App && ./build_app.sh                                      # MacShade.app
 ```
+
+### Local checks
+
+From the repository root, run `swift test --package-path App --scratch-path "$(mktemp -d)"` for isolated launcher tests and `bash mac/tests/check_logging.sh` for native logging tests. Run `bash mac/tests/check_bridge.sh --metal` for the simulated failure paths with a synthetic Metal surface. `bash work/check_maclook.sh` checks both editing and performance modes with SPIRV-Tools. None of these checks launches a game.
+
+For a signed local ZIP in a cloud-synced workspace, set `MACSHADE_BUILD_ZIP` to an absolute output filename when running `App/build_app.sh`. The script signs in a temporary directory to keep file-provider metadata out of the archive.
 
 ### Signing and DMG
 
@@ -104,7 +141,7 @@ keychain profile exists — notarizes and staples it. One-time setup: `xcrun not
 ## Debug environment variables
 
 `MACSHADE_BASE`, `MACSHADE_TRACE`, `MACSHADE_LOG_STDERR`, `MACSHADE_TEST_KEYS=frame:vk,…`, `MACSHADE_CRASH_TRACE`, `MACSHADE_BRIDGE_DEBUG`, `MACSHADE_BRIDGE_STATS=1`,
-`MACSHADE_FILTER_DEBUG=1`, `MACSHADE_FILTER_OPEN_OVERLAY=1` (screen filter helper: open ReShade's menu after 4 s), `MACSHADE_LIB`, `MACSHADE_DISABLE_GL_BRIDGE`, `MACSHADE_DISABLE_METAL_BRIDGE`, `MACSHADE_PIPELINE`, `MACSHADE_FPS_LIMIT`, `MACSHADE_NO_DEPTH`.
+`MACSHADE_FILTER_DEBUG=1`, `MACSHADE_FILTER_OPEN_OVERLAY=1` (screen filter helper: open ReShade's menu after 4 s), `MACSHADE_LIB`, `MACSHADE_DISABLE_GL_BRIDGE`, `MACSHADE_DISABLE_METAL_BRIDGE`, `MACSHADE_PIPELINE`, `MACSHADE_PIPELINE_METAL`, `MACSHADE_PIPELINE_FILTER`, `MACSHADE_FPS_LIMIT`, `MACSHADE_NO_DEPTH`.
 
 ## Credits and licenses
 

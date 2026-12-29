@@ -9,7 +9,8 @@ struct EffectPackage: Identifiable, Hashable {
     var repositoryURL: URL?
 }
 
-enum PackageError: Error, CustomStringConvertible {
+enum PackageError: LocalizedError, CustomStringConvertible {
+    var errorDescription: String? { description }
     case failed(String)
     var description: String { if case .failed(let m) = self { return m }; return "" }
 }
@@ -113,15 +114,4 @@ enum PackageManager {
         return nil
     }
 
-    /// Imports a preset file into a game's instance and makes it the active preset.
-    @MainActor static func importPreset(_ file: URL, for game: Game) throws {
-        let dir = Paths.instance(for: game)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        var target = dir.appendingPathComponent(file.lastPathComponent)
-        if FileManager.default.fileExists(atPath: target.path) && target.path != file.path {
-            target = dir.appendingPathComponent(file.deletingPathExtension().lastPathComponent + "-" + String(UUID().uuidString.prefix(4)) + ".ini")
-        }
-        if target.path != file.path { try FileManager.default.copyItem(at: file, to: target) }
-        Presets.activate(target.lastPathComponent, for: game)
-    }
 }

@@ -1,8 +1,62 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 
 enum Phase: Equatable { case idle, preparing(String), running, failed(String) }
+
+/// Keep the stop request with this particular launch. The next launch of the
+/// same game must never inherit it, even when the previous process crashed.
+struct TrackedLaunch {
+    enum Target {
+        case game(started: Date)
+        case screenFilter(gamePID: pid_t)
+    }
+
+    let process: Process
+    let target: Target
+    var stopRequested = false
+    var output: LaunchOutput?
+
+    /// ioquake3 can call renderer teardown inside its SIGTERM handler. Ask the
+    /// application to quit instead, including on a retry after a cancelled quit.
+    mutating func requestStop(quit: () -> Bool, terminate: () -> Void) -> Bool {
+        if case .game = target, let name = process.executableURL?.lastPathComponent,
+           GameArguments.isIOQuake3(name) {
+            stopRequested = quit()
+            return stopRequested
+        }
+        if !stopRequested {
+            stopRequested = true
+            terminate()
+        }
+        return true
+    }
+
+    func finalPhase(reason: Process.TerminationReason, status: Int32, log: String, now: Date = Date()) -> Phase {
+        if stopRequested {
+            if reason == .uncaughtSignal && status == SIGTERM { return .idle }
+            if reason == .exit {
+                if status == 0 || status == SIGTERM { return .idle }
+                // ioquake3 catches SIGTERM and exits with 1. Require confirmation in this run's game log.
+                if case .game = target, status == 1,
+                   log.range(of: #"\bReceived signal 15\b"#, options: .regularExpression) != nil { return .idle }
+            }
+        }
+        if reason == .uncaughtSignal { return .failed(L("Stopped by signal %d.", Int(status))) }
+        switch target {
+        case .game(let started):
+            if now.timeIntervalSince(started) < 10 {
+                return .failed(L("The game quit within seconds (status %d). Some games only run through their own launcher (Steam, EA app …) and refuse a copy.", Int(status)))
+            }
+        case .screenFilter:
+            if reason == .exit && status == 4 { return .failed(L("Screen filter failed. The game continues without effects.")) }
+            if reason == .exit && status == 3 { return .failed(L("Screen filter mode needs permission: allow MacShade under System Settings > Privacy & Security > Screen & System Audio Recording, then start again.")) }
+        }
+        return status == 0 ? .idle : .failed(L("Exited (status %d).", Int(status)))
+    }
+}
+
 /// How ReShade reaches the game's frames.
 enum GraphicsAPI {
     case vulkan   // MoltenVK: hooked directly, with depth buffer access
@@ -26,6 +80,7 @@ struct GameInfo {
     var executable: String?
     var archs: String
     var api: GraphicsAPI
+    var linksGL = false, linksMetal = false
 }
 
 @discardableResult
@@ -53,7 +108,10 @@ func splitArguments(_ s: String) -> [String] {
 /// Some games start through a shell script (`exec "$DIR/binary" "$@"`). The system shell drops DYLD_INSERT_LIBRARIES, so ReShade has to go straight to the program the script starts.
 /// Reads simple `NAME="value"` lines and the `exec` line; anything that needs a shell to evaluate (command substitution, unknown variables) gives nil.
 func scriptTarget(_ exe: URL) -> URL? {
-    guard let text = try? String(contentsOf: exe, encoding: .utf8), text.hasPrefix("#!") else { return nil }
+    guard let handle = try? FileHandle(forReadingFrom: exe) else { return nil }
+    defer { try? handle.close() }
+    guard let data = try? handle.read(upToCount: 65_536), data.starts(with: [35, 33]),
+          let text = String(data: data, encoding: .utf8) else { return nil }
     var vars: [String: String] = [:]
     func expand(_ s: String) -> String? {
         var out = s
@@ -89,7 +147,7 @@ func inspectGame(_ path: String) -> GameInfo {
         let out = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
         return r.status == 0 && !out.isEmpty ? out : "?"   // e.g. a launcher script instead of a program
     } ?? "?"
-    var api = GraphicsAPI.unknown
+    var api = GraphicsAPI.unknown, gl = false, metal = false
     let fm = FileManager.default
     if let exe, shell("/usr/bin/nm", ["-gU", exe.path]).output.contains(" _vkCreateInstance") { return GameInfo(executable: exe.path, archs: archs, api: .staticVulkan) }   // e.g. Raze: MoltenVK is part of the program
     if let en = fm.enumerator(atPath: root.path) {
@@ -103,10 +161,13 @@ func inspectGame(_ path: String) -> GameInfo {
         }
         for c in candidates {
             let out = shell("/usr/bin/otool", ["-L", c]).output
-            if out.contains("OpenGL.framework") || out.contains("Metal.framework") { api = .bridge; break }
+            gl = gl || out.contains("OpenGL.framework")
+            metal = metal || out.contains("Metal.framework")
+            if gl || metal { api = .bridge }
+            if gl && metal { break }
         }
     }
-    return GameInfo(executable: exe?.path, archs: archs, api: api)
+    return GameInfo(executable: exe?.path, archs: archs, api: api, linksGL: gl, linksMetal: metal)
 }
 
 /// Fingerprint of a bundle: relative path, size and modification time of every file (a few thousand `stat`s, no file is read). Changes to any file inside
@@ -130,15 +191,45 @@ final class Launcher: ObservableObject {
     @Published var log: [UUID: String] = [:]
     @Published var reshadeLog: [UUID: String] = [:]
     /// What ReShade really hooked in the last start, read from its log (nil: not started yet).
-    @Published var observedPath: [UUID: String] = [:]
-    private var processes: [UUID: Process] = [:]
-    private var gamePIDs: [UUID: pid_t] = [:]   // screen filter mode: the game runs on its own, only the helper is our process
+    @Published var renderStatus: [UUID: RenderStatus] = [:]
+    @Published private(set) var reports: [UUID: RecordedLaunch] = [:]
+    private var recordingSince: [UUID: Date] = [:]
+    private var gameTail: [UUID: LogTail] = [:], effectTail: [UUID: LogTail] = [:]
+    var inspections: [UUID: GameInfo] = [:]
+    private var sessions: [UUID: Presets.Session] = [:]
+    private var processes: [UUID: TrackedLaunch] = [:]
     private var preparing: [UUID: Task<Void, Never>] = [:]   // start in progress (copy being prepared)
     /// True from the click on Start until the game has quit: a second start, removing or moving the copies must wait.
-    func isBusy(_ id: UUID) -> Bool { processes[id] != nil || preparing[id] != nil }
+    func isBusy(_ id: UUID) -> Bool {
+        if case .preparing = phase(of: id) { return true }
+        return processes[id] != nil || preparing[id] != nil
+    }
     private var timers: [UUID: Timer] = [:]
 
     func phase(of id: UUID) -> Phase { phase[id] ?? .idle }
+
+    func loadReport(for id: UUID) {
+        if reports[id] == nil { reports[id] = RecordedLaunch.load(for: id) }
+    }
+
+    private func completeReport(_ game: Game, outcome: String) {
+        let id = game.id
+        guard let start = recordingSince.removeValue(forKey: id) else { return }
+        let report = DiagnosticReport(game: game, status: renderStatus[id] ?? RenderStatus(),
+                                      gameLog: log[id] ?? "", reshadeLog: reshadeLog[id] ?? "",
+                                      outcome: outcome, duration: Date().timeIntervalSince(start))
+        let entry = RecordedLaunch(date: start, report: report)
+        reports[id] = entry
+        do { try entry.save(for: id) }
+        catch { reportSaveFailed.insert(id); return }
+        reportSaveFailed.remove(id)
+    }
+    @Published private(set) var reportSaveFailed = Set<UUID>()
+
+    private func fail(_ game: Game, _ message: String, outcome: String = "launch failed") {
+        phase[game.id] = .failed(message)
+        completeReport(game, outcome: outcome)
+    }
 
     // MARK: copy + sign
     /// Quetoo (and maybe others) replaces its own files when it finds a newer version, which brings back the original hardened signature and loses ReShade. A `.managed`
@@ -200,110 +291,106 @@ final class Launcher: ObservableObject {
     /// MacShade's own environment for a game, minus the per-game switches: they are set from the game's profile below, so a value that MacShade itself was started with must not stay in force when the profile says off.
     nonisolated static func inheritedEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
-        for key in ["MACSHADE_PIPELINE", "MACSHADE_PIPELINE_METAL", "MACSHADE_FPS_LIMIT"] { env[key] = nil }
+        for key in ["MACSHADE_PIPELINE", "MACSHADE_PIPELINE_METAL", "MACSHADE_PIPELINE_FILTER", "MACSHADE_FPS_LIMIT", "MACSHADE_LOGGING", "MACSHADE_LOG_STDERR"] { env[key] = nil }
         return env
     }
 
     // MARK: ReShade instance (per game configuration folder)
 
-    /// Sets `key` in `[section]` of an INI file, creating section/key when needed. Other content (e.g. written by ReShade itself) is kept.
-    static func iniSet(_ url: URL, section: String, key: String, value: String, onlyIfMissing: Bool = false) {
-        var lines = ((try? String(contentsOf: url, encoding: .utf8)) ?? "").components(separatedBy: "\n")
-        if lines.last == "" { lines.removeLast() }
-        var sectionStart: Int? = nil, sectionEnd = lines.count, keyIndex: Int? = nil
-        for (i, line) in lines.enumerated() {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("[") {
-                if sectionStart != nil { sectionEnd = i; break }
-                if t == "[\(section)]" { sectionStart = i }
-            } else if sectionStart != nil, t.hasPrefix(key + "=") { keyIndex = i }
-        }
-        if let k = keyIndex { if !onlyIfMissing { lines[k] = "\(key)=\(value)" } }
-        else if sectionStart != nil { lines.insert("\(key)=\(value)", at: sectionEnd) }
-        else { lines.append("[\(section)]"); lines.append("\(key)=\(value)") }
-        try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
-    }
-
-    /// Value of `key` in `[section]` of an INI file (nil when absent).
-    static func iniGet(_ url: URL, section: String, key: String) -> String? {
-        var inSection = false
-        for line in ((try? String(contentsOf: url, encoding: .utf8)) ?? "").components(separatedBy: "\n") {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("[") { inSection = t == "[\(section)]" }
-            else if inSection, t.hasPrefix(key + "=") { return String(t.dropFirst(key.count + 1)) }
-        }
-        return nil
-    }
-
-    /// Creates the instance folder and (re)writes the settings the launcher owns. Everything the user changes inside ReShade stays untouched.
+    /// One read/modify/write per preparation. Do not mark migrations complete if the write failed.
     @discardableResult
-    static func prepareInstance(_ game: Game) -> URL {
-        let fm = FileManager.default
-        let dir = Paths.instance(for: game)
+    static func prepareInstance(_ game: Game, info: GameInfo? = nil) throws -> URL {
+        let fm = FileManager.default, dir = Paths.instance(for: game)
         let screenshots = dir.appendingPathComponent("Screenshots")
-        for d in [dir, screenshots, dir.appendingPathComponent("cache")] { try? fm.createDirectory(at: d, withIntermediateDirectories: true) }
+        for d in [dir, screenshots, dir.appendingPathComponent("cache")] { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
         let ini = dir.appendingPathComponent("ReShade.ini")
+        var config = try INI(reading: ini, create: true)
         let collections = Paths.collectionDirs()
-        let shaders = collections.map { $0.appendingPathComponent("Shaders").path + "/**" }.joined(separator: ",")
-        let textures = collections.filter { fm.fileExists(atPath: $0.appendingPathComponent("Textures").path) }
-            .map { $0.appendingPathComponent("Textures").path + "/**" }.joined(separator: ",")
-        iniSet(ini, section: "GENERAL", key: "EffectSearchPaths", value: shaders)
-        iniSet(ini, section: "GENERAL", key: "TextureSearchPaths", value: textures)
-        iniSet(ini, section: "GENERAL", key: "IntermediateCachePath", value: dir.appendingPathComponent("cache").path)
-        iniSet(ini, section: "GENERAL", key: "SkipLoadingDisabledEffects", value: "1", onlyIfMissing: true)
-        Presets.writeDefault(for: game)
-        iniSet(ini, section: "GENERAL", key: "PresetPath", value: Presets.url(Presets.defaultName, for: game).path, onlyIfMissing: true)
-        iniSet(ini, section: "SCREENSHOT", key: "SavePath", value: screenshots.path, onlyIfMissing: true)
-        iniSet(ini, section: "OVERLAY", key: "ShowFPS", value: "1", onlyIfMissing: true)
-        // Shortcuts chosen in the launcher are applied when they change; later changes made inside ReShade stay untouched
+        func paths(_ folder: String) -> String {
+            collections.map { $0.appendingPathComponent(folder).path }
+                .filter { fm.fileExists(atPath: $0) }.map { $0 + "/**" }.joined(separator: ",")
+        }
+        config.set("GENERAL", "EffectSearchPaths", paths("Shaders"))
+        config.set("GENERAL", "TextureSearchPaths", paths("Textures"))
+        config.set("GENERAL", "IntermediateCachePath", dir.appendingPathComponent("cache").path)
+        config.set("GENERAL", "SkipLoadingDisabledEffects", "1", ifMissing: true)
+        try Presets.writeDefault(for: game)
+        config.set("GENERAL", "PresetPath", Presets.url(Presets.defaultName, for: game).path, ifMissing: true)
+        config.set("SCREENSHOT", "SavePath", screenshots.path, ifMissing: true)
+        config.set("OVERLAY", "ShowFPS", "1", ifMissing: true)
         let applied = dir.appendingPathComponent(".keys")
         let wanted = "\(game.overlayKey.iniValue);\(game.screenshotKey.iniValue);\(game.effectsKey.iniValue)"
-        if (try? String(contentsOf: applied, encoding: .utf8)) != wanted {
-            iniSet(ini, section: "INPUT", key: "KeyOverlay", value: game.overlayKey.iniValue)
-            iniSet(ini, section: "INPUT", key: "KeyScreenshot", value: game.screenshotKey.iniValue)
-            iniSet(ini, section: "INPUT", key: "KeyEffects", value: game.effectsKey.iniValue)
-            try? wanted.write(to: applied, atomically: true, encoding: .utf8)
+        let updateKeys = (try? String(contentsOf: applied, encoding: .utf8)) != wanted
+        if updateKeys {
+            config.set("INPUT", "KeyOverlay", game.overlayKey.iniValue)
+            config.set("INPUT", "KeyScreenshot", game.screenshotKey.iniValue)
+            config.set("INPUT", "KeyEffects", game.effectsKey.iniValue)
         }
-        // once per instance, for games on the OpenGL/Metal bridge: the depth buffer it supplies is not reversed (ReShade assumes reversed depth by default)
         let depthDefs = dir.appendingPathComponent(".depthdefs")
-        if !fm.fileExists(atPath: depthDefs.path) {
-            if inspectGame(game.sourcePath).api == .bridge, (iniGet(ini, section: "GENERAL", key: "PreprocessorDefinitions") ?? "").isEmpty {
-                iniSet(ini, section: "GENERAL", key: "PreprocessorDefinitions", value: "RESHADE_DEPTH_INPUT_IS_REVERSED=0")
-            }
-            fm.createFile(atPath: depthDefs.path, contents: Data())
+        let updateDepth = info != nil && !fm.fileExists(atPath: depthDefs.path)
+        if updateDepth && info?.api == .bridge && (config.get("GENERAL", "PreprocessorDefinitions") ?? "").isEmpty {
+            config.set("GENERAL", "PreprocessorDefinitions", "RESHADE_DEPTH_INPUT_IS_REVERSED=0")
         }
-        // the before/after screenshot view was removed again: switch "save before and after images" back off once
         let shots = dir.appendingPathComponent(".shots")
-        if fm.fileExists(atPath: shots.path) { iniSet(ini, section: "SCREENSHOT", key: "SaveBeforeShot", value: "0"); try? fm.removeItem(at: shots) }
+        let resetShots = fm.fileExists(atPath: shots.path)
+        if resetShots { config.set("SCREENSHOT", "SaveBeforeShot", "0") }
+        try config.write(to: ini)
+        if updateKeys { try wanted.write(to: applied, atomically: true, encoding: .utf8) }
+        if updateDepth { try Data().write(to: depthDefs) }
+        if resetShots { try fm.removeItem(at: shots) }
         return dir
+    }
+
+    private func beginSession(_ game: Game, info: GameInfo? = nil) throws -> URL {
+        let dir = try Self.prepareInstance(game, info: info)
+        sessions[game.id] = try Presets.Session.begin(game)
+        gameTail[game.id] = nil
+        effectTail[game.id] = nil
+        renderStatus[game.id] = nil
+        return dir
+    }
+
+    private func finishSession(_ game: Game) {
+        guard let session = sessions.removeValue(forKey: game.id) else { return }
+        do { try session.finish(game) }
+        catch { phase[game.id] = .failed(error.localizedDescription) }
     }
 
     // MARK: run
     func start(_ game: Game, force: Bool = false) {
         guard !isBusy(game.id) else { return }
+        renderStatus[game.id] = nil
+        log[game.id] = nil
+        reshadeLog[game.id] = nil
+        recordingSince[game.id] = game.diagnosticLogging ? Date() : nil
         if game.captureMode { startFiltered(game); return }
-        guard FileManager.default.fileExists(atPath: Paths.dylib.path) else { phase[game.id] = .failed(L("libmacshade.dylib is missing from the app bundle.")); return }
-        phase[game.id] = .preparing(L("Preparing …")); log[game.id] = ""; reshadeLog[game.id] = ""
+        guard FileManager.default.fileExists(atPath: Paths.dylib.path) else { fail(game, L("libmacshade.dylib is missing from the app bundle."), outcome: "missing library"); return }
+        phase[game.id] = .preparing(L("Preparing …"))
         let id = game.id
+        let known = inspections[id]
         preparing[id] = Task.detached {
             do {
+                let info = known ?? inspectGame(game.sourcePath)
+                if info.api == .staticVulkan { throw PackageError.failed(info.api.label) }
+                if info.archs != "?" && !info.archs.contains("arm64") {
+                    throw PackageError.failed(L("No arm64 version – ReShade cannot be loaded."))
+                }
+                try Task.checkCancellation()
                 let copy = try Launcher.prepareCopy(game, force: force) { msg in Task { @MainActor in if self.preparing[id] != nil { self.phase[id] = .preparing(msg) } } }
-                await MainActor.run { if !Task.isCancelled { self.launch(game, copy: copy) } }   // stopped meanwhile: do not start
-            } catch { await MainActor.run { if !Task.isCancelled { self.phase[id] = .failed("\(error)") } } }
+                await MainActor.run { if !Task.isCancelled { self.launch(game, copy: copy, info: info) } }   // stopped meanwhile: do not start
+            } catch { await MainActor.run { if !Task.isCancelled { self.fail(game, "\(error)", outcome: "game preparation failed") } } }
             await MainActor.run { self.preparing[id] = nil }
         }
     }
 
-    private func launch(_ game: Game, copy: URL) {
-        guard var exe = Bundle(url: copy)?.executableURL else { phase[game.id] = .failed(L("No executable found in the app package.")); return }
+    private func launch(_ game: Game, copy: URL, info: GameInfo) {
+        guard var exe = Bundle(url: copy)?.executableURL else { fail(game, L("No executable found in the app package."), outcome: "missing executable"); return }
         let viaScript = scriptTarget(exe)
         if let viaScript { exe = viaScript }   // started straight from where the script points, see scriptTarget
-        let instance = Launcher.prepareInstance(game)
-        let logURL = Paths.logs.appendingPathComponent("\(game.id.uuidString).log")
-        FileManager.default.createFile(atPath: logURL.path, contents: nil)
-        guard let out = try? FileHandle(forWritingTo: logURL) else { phase[game.id] = .failed(L("Log file is not writable.")); return }
-
-        let arguments = launchArguments(game)
+        let instance: URL
+        do { instance = try beginSession(game, info: info) }
+        catch { fail(game, error.localizedDescription, outcome: "profile preparation failed"); return }
+        let arguments = GameArguments.resolve(game, executable: exe.lastPathComponent, copied: viaScript == nil)
         let p = Process(); p.executableURL = exe; p.arguments = arguments
         var env = Launcher.inheritedEnvironment()
         env["DYLD_INSERT_LIBRARIES"] = Paths.dylib.path
@@ -316,79 +403,61 @@ final class Launcher: ObservableObject {
         if game.pipelineMetal { env["MACSHADE_PIPELINE_METAL"] = "1" }
         if game.fpsLimit > 0 { env["MACSHADE_FPS_LIMIT"] = String(game.fpsLimit) }
         p.environment = env
-        p.standardOutput = out; p.standardError = out
-        let id = game.id, started = Date()
-        p.terminationHandler = { proc in
-            Task { @MainActor in
-                self.timers[id]?.invalidate(); self.timers[id] = nil; self.processes[id] = nil
-                self.readLog(id, logURL)
-                let stoppedByUs = proc.terminationReason == .exit && proc.terminationStatus == 15
-                if !stoppedByUs, Date().timeIntervalSince(started) < 10 {   // gone within seconds: typical for games that insist on their own launcher (Steam, EA app, …)
-                    self.phase[id] = .failed(L("The game quit within seconds (status %d). Some games only run through their own launcher (Steam, EA app …) and refuse a copy.", Int(proc.terminationStatus)))
-                    return
-                }
-                self.phase[id] = proc.terminationStatus == 0 || stoppedByUs ? .idle
-                    : .failed(L("Exited (status %d). See the log.", Int(proc.terminationStatus)))
-            }
-        }
-        Launcher.archiveLog(Paths.instances.appendingPathComponent(id.uuidString))   // a failed injection must not show the previous start's path
-        observedPath[id] = nil; reshadeLog[id] = nil
-        do { try p.run() } catch { phase[id] = .failed(L("Launch failed: %@", error.localizedDescription)); return }
-        processes[id] = p; phase[id] = .running
-        timers[id] = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { _ in Task { @MainActor in self.readLog(id, logURL) } }
+        run(p, target: .game(started: Date()), game: game, instance: instance)
     }
 
     /// Opens the game as it is, without ReShade (no copy, no injection), with the start parameters of the game.
     func startPlain(_ game: Game) {
         let id = game.id
-        let config = NSWorkspace.OpenConfiguration(); config.arguments = splitArguments(game.arguments); config.activates = true
+        guard canOpenProfile(game) else { return }
+        let config = NSWorkspace.OpenConfiguration()
+        config.arguments = GameArguments.resolve(game, suppressRestore: false)
+        config.activates = true
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: game.sourcePath), configuration: config) { _, error in
             if let error { Task { @MainActor in self.phase[id] = .failed(L("Launch failed: %@", error.localizedDescription)) } }
         }
     }
 
-    /// The game's start parameters plus, if wanted, the flag that stops macOS from asking to restore windows.
-    private func launchArguments(_ game: Game) -> [String] {
-        var arguments = splitArguments(game.arguments)
-        if game.suppressRestoreDialog {
-            // Quake-style engines (Q3, Quake3e ...) join everything after a "+command" into that command: put the flag in front of the first "+" or it ends up in the last value
-            let flag = ["-ApplePersistenceIgnoreState", "YES"]
-            if let i = arguments.firstIndex(where: { $0.hasPrefix("+") }) { arguments.insert(contentsOf: flag, at: i) } else { arguments += flag }
+    // macOS may reuse an existing Raze process and ignore the requested game archive.
+    private func canOpenProfile(_ game: Game) -> Bool {
+        guard Duke3D.matches(game) else { return true }
+        let url = URL(fileURLWithPath: game.sourcePath)
+        if NSWorkspace.shared.runningApplications.contains(where: { $0.bundleURL?.standardizedFileURL == url.standardizedFileURL }) {
+            phase[game.id] = .failed(L("Quit Raze before starting Duke Nukem 3D."))
+            return false
         }
-        return arguments
+        return true
     }
 
     // MARK: screen filter mode
     /// Starts the game normally (no copy, no injection) and the helper that filters its window.
     private func startFiltered(_ game: Game) {
+        guard canOpenProfile(game) else { completeReport(game, outcome: "game already open"); return }
         let id = game.id
-        guard let helper = Bundle.main.url(forAuxiliaryExecutable: "MacShadeFilter"), FileManager.default.fileExists(atPath: Paths.dylib.path) else { phase[id] = .failed(L("The screen filter helper is missing from the app bundle.")); return }
+        guard let helper = Bundle.main.url(forAuxiliaryExecutable: "MacShadeFilter"), FileManager.default.fileExists(atPath: Paths.dylib.path) else { fail(game, L("The screen filter helper is missing from the app bundle."), outcome: "missing screen filter"); return }
         // without the Screen Recording permission nothing works: ask now and do not start the game unfiltered
-        if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess(); phase[id] = .failed(L("Screen filter mode needs permission: allow MacShade under System Settings > Privacy & Security > Screen & System Audio Recording, then start again.")); return }
-        phase[id] = .preparing(L("Starting the game …")); log[id] = ""; reshadeLog[id] = ""
-        let instance = Launcher.prepareInstance(game)
-        let logURL = Paths.logs.appendingPathComponent("\(id.uuidString).log")
-        FileManager.default.createFile(atPath: logURL.path, contents: nil)
-        Launcher.archiveLog(instance); observedPath[id] = nil
+        if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess(); fail(game, L("Screen filter mode needs permission: allow MacShade under System Settings > Privacy & Security > Screen & System Audio Recording, then start again."), outcome: "screen recording permission missing"); return }
+        phase[id] = .preparing(L("Starting the game …"))
+        let instance: URL
+        do { instance = try beginSession(game) }
+        catch { fail(game, error.localizedDescription, outcome: "profile preparation failed"); return }
         let appURL = URL(fileURLWithPath: game.sourcePath)
-        let begin: (pid_t) -> Void = { pid in self.runHelper(game, helper: helper, pid: pid, instance: instance, logURL: logURL) }
+        let begin: (pid_t) -> Void = { pid in self.runHelper(game, helper: helper, pid: pid, instance: instance) }
         if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleURL?.standardizedFileURL == appURL.standardizedFileURL && !$0.isTerminated }) { begin(running.processIdentifier); return }
-        let arguments = launchArguments(game)
+        let arguments = GameArguments.resolve(game)
         let config = NSWorkspace.OpenConfiguration(); config.arguments = arguments; config.activates = true
         NSWorkspace.shared.openApplication(at: appURL, configuration: config) { app, error in
             Task { @MainActor in
-                if let app { begin(app.processIdentifier) } else { self.phase[id] = .failed(L("Launch failed: %@", error?.localizedDescription ?? "?")) }
+                if let app { begin(app.processIdentifier) } else { self.finishSession(game); self.fail(game, L("Launch failed: %@", error?.localizedDescription ?? "?")) }
             }
         }
     }
 
-    private func runHelper(_ game: Game, helper: URL, pid: pid_t, instance: URL, logURL: URL) {
-        let id = game.id
+    private func runHelper(_ game: Game, helper: URL, pid: pid_t, instance: URL) {
         func mac(_ k: KeyBinding) -> String {
             let code = KeyNames.macToVK.filter { $0.value == k.vk }.keys.min() ?? 0xFFFF
             return "\(code == 0xFFFF ? -1 : Int(code)):\((k.ctrl ? 1 : 0) | (k.shift ? 2 : 0) | (k.alt ? 4 : 0))"
         }
-        guard let out = try? FileHandle(forWritingTo: logURL) else { phase[id] = .failed(L("Log file is not writable.")); return }
         let p = Process(); p.executableURL = helper
         p.arguments = ["--pid", String(pid), "--overlay", mac(game.overlayKey), "--effects", mac(game.effectsKey), "--screenshot", mac(game.screenshotKey)] + (game.captureHalfResolution ? ["--scale", "0.5"] : game.captureDynamic ? ["--dynamic"] : [])
         var env = Launcher.inheritedEnvironment()
@@ -396,42 +465,80 @@ final class Launcher: ObservableObject {
         env["MACSHADE_MOLTENVK"] = Paths.dylib.deletingLastPathComponent().appendingPathComponent("libMoltenVK.dylib").path
         env["MACSHADE_BASE"] = instance.path
         if game.fpsLimit > 0 { env["MACSHADE_FPS_LIMIT"] = String(game.fpsLimit) }
-        if game.pipeline { env["MACSHADE_PIPELINE"] = "1" }   // several frames in flight (about two frames more delay)
-        p.environment = env; p.standardOutput = out; p.standardError = out
-        p.terminationHandler = { proc in
-            Task { @MainActor in
-                self.timers[id]?.invalidate(); self.timers[id] = nil; self.processes[id] = nil; self.gamePIDs[id] = nil
-                self.readLog(id, logURL)
-                if proc.terminationStatus == 3 { self.phase[id] = .failed(L("Screen filter mode needs permission: allow MacShade under System Settings > Privacy & Security > Screen & System Audio Recording, then start again.")); return }
-                self.phase[id] = proc.terminationReason == .exit && (proc.terminationStatus == 0 || proc.terminationStatus == 15) ? .idle : .failed(L("Exited (status %d). See the log.", Int(proc.terminationStatus)))
-            }
-        }
-        do { try p.run() } catch { phase[id] = .failed(L("Launch failed: %@", error.localizedDescription)); return }
-        processes[id] = p; gamePIDs[id] = pid; phase[id] = .running
-        timers[id] = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { _ in Task { @MainActor in self.readLog(id, logURL) } }
+        env["MACSHADE_PIPELINE_FILTER"] = game.pipelineFilter ? "1" : "0"
+        p.environment = env
+        run(p, target: .screenFilter(gamePID: pid), game: game, instance: instance)
     }
 
-    private func readLog(_ id: UUID, _ url: URL) {
-        if let data = try? Data(contentsOf: url) {
-            let text = String(decoding: data.suffix(24_000), as: UTF8.self)
-            if log[id] != text { log[id] = text }
+    private func run(_ p: Process, target: TrackedLaunch.Target, game: Game, instance: URL) {
+        let id = game.id
+        let output: LaunchOutput
+        do { output = try LaunchOutput.configure(p, game: game, instance: instance) }
+        catch {
+            finishSession(game)
+            fail(game, L("Log file is not writable."), outcome: "output setup failed")
+            return
         }
+        p.terminationHandler = { proc in
+            Task { @MainActor in
+                guard let launch = self.processes[id], launch.process === proc, let output = launch.output else { return }
+                self.timers.removeValue(forKey: id)?.invalidate()
+                self.processes[id] = nil
+                self.readOutput(id, output, final: true)
+                self.phase[id] = launch.finalPhase(reason: proc.terminationReason, status: proc.terminationStatus, log: self.log[id] ?? "")
+                let outcome = proc.terminationReason == .uncaughtSignal
+                    ? "signal \(proc.terminationStatus)" + (proc.terminationStatus == SIGABRT ? " (SIGABRT)" : "")
+                    : "exit \(proc.terminationStatus)"
+                self.completeReport(game, outcome: (launch.stopRequested ? "stop requested, " : "") + outcome)
+                self.finishSession(game)
+            }
+        }
+        do { try p.run() } catch { finishSession(game); fail(game, L("Launch failed: %@", error.localizedDescription)); return }
+        processes[id] = TrackedLaunch(process: p, target: target, output: output)
+        phase[id] = .running
+        timers[id] = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self, weak p] _ in
+            Task { @MainActor in
+                guard let self, let p, let launch = self.processes[id], launch.process === p, let output = launch.output else { return }
+                self.readOutput(id, output, final: false)
+            }
+        }
+    }
+
+    private func readOutput(_ id: UUID, _ output: LaunchOutput, final: Bool) {
+        if case .live(let stream) = output {
+            let status = stream.snapshot(final: final)
+            if renderStatus[id] != status { renderStatus[id] = status }
+            return
+        }
+        guard case .files(let url) = output else { return }
+        if let text = gameTail[id, default: LogTail()].refresh(url), log[id] != text { log[id] = text }
         let reshade = Paths.instances.appendingPathComponent(id.uuidString).appendingPathComponent("ReShade.log")
-        if let data = try? Data(contentsOf: reshade) {
-            let text = String(decoding: data.suffix(24_000), as: UTF8.self)
+        if let text = effectTail[id, default: LogTail()].refresh(reshade, parse: true) {
             if reshadeLog[id] != text { reshadeLog[id] = text }
-            let full = String(decoding: data, as: UTF8.self)
-            let seen: String? = full.contains("Initializing ReShade")
-                ? (full.contains("Screen filter: processing") ? L("Screen filter") : full.contains("Bridge: pipelined processing") || full.contains("Bridge: processing") ? L("OpenGL/Metal bridge")
-                    : full.contains("Running on") ? L("Vulkan (direct)") : L("ReShade loaded, but no graphics path was hooked")) : nil
-            if observedPath[id] != seen { observedPath[id] = seen }
+            let status = effectTail[id]?.status
+            if renderStatus[id] != status { renderStatus[id] = status }
         }
     }
 
     func stop(_ game: Game) {
-        if let t = preparing[game.id] { t.cancel(); phase[game.id] = .idle }   // ponytail: the copy step itself finishes, only the launch is skipped
-        processes[game.id]?.terminate()
-        if let pid = gamePIDs[game.id] { NSRunningApplication(processIdentifier: pid)?.terminate() }   // screen filter mode: the game is a separate process
+        guard let launch = processes[game.id] else {
+            if let t = preparing[game.id] { t.cancel(); phase[game.id] = .idle; recordingSince[game.id] = nil }
+            return
+        }
+        if launch.process.isRunning {
+            let accepted = processes[game.id]?.requestStop(
+                quit: { GameStop.quit(pid: launch.process.processIdentifier) },
+                terminate: { launch.process.terminate() }
+            )
+            if accepted == false && launch.process.isRunning {
+                let alert = NSAlert()
+                alert.alertStyle = .informational
+                alert.messageText = L("MacShade could not ask ioquake3 to quit. Please quit from the game menu.")
+                if let window = NSApp.keyWindow { alert.beginSheetModal(for: window, completionHandler: nil) }
+                else { alert.runModal() }
+            }
+        }
+        if case .screenFilter(let pid) = launch.target { NSRunningApplication(processIdentifier: pid)?.terminate() }
     }
 }
 

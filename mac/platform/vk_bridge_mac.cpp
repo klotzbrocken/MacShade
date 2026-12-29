@@ -6,6 +6,7 @@
 //   ->  ReShade renders effects and the overlay into it (as if it were the swap chain back buffer)  ->  game shows the IOSurface again.
 // ReShade itself is untouched: it believes it runs on an ordinary Vulkan swap chain (created on a detached CAMetalLayer) whose back buffer
 // is replaced by the imported image (swapchain_impl::_override_image).
+#include "vk_bridge_mac.hpp"
 #include "vulkan_hooks.hpp"
 #include "vulkan_impl_device.hpp"
 #include "vulkan_impl_swapchain.hpp"
@@ -77,6 +78,29 @@ namespace
 	template <typename F> F device_fn(const char *name) { return reinterpret_cast<F>(macshade_vk_gdpa(s_bridge.device, name)); }
 
 #define CHECK(call) do { const int r_ = static_cast<int>(call); if (r_ < 0) { reshade::log::message(reshade::log::level::error, "Bridge: %s failed (%d).", #call, r_); return false; } } while (0)
+
+	// A timeout is a positive Vulkan result but does not permit reading or reusing the slot.
+	bool frame_result(VkResult result, const char *operation, int slot)
+	{
+		if (result == VK_SUCCESS) return true;
+		reshade::log::message(reshade::log::level::error, "Bridge: %s failed in slot %d (%d). Stopping the pipeline.", operation, slot, (int)result);
+		s_bridge.failed = true;
+		return false;
+	}
+
+	// Only the final submission signals the slot's fence. In particular, a rejected
+	// copy-out after a successful copy-in must never schedule a wait for this fence.
+	bool submit_copy(PFN_vkQueueSubmit submit, int slot, bool output)
+	{
+		Bridge &b = s_bridge;
+		VkSubmitInfo info = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+		info.commandBufferCount = 1;
+		info.pCommandBuffers = output ? &b.cb_out[slot] : &b.cb_in[slot];
+		const VkResult result = submit(b.queue, 1, &info, output ? b.fence[slot] : VK_NULL_HANDLE);
+		if (!frame_result(result, output ? "submit copy-out" : "submit copy-in", slot)) return false;
+		if (output) b.pending[slot] = true;
+		return true;
+	}
 
 	bool find_driver()
 	{
@@ -194,23 +218,22 @@ namespace
 		// ReShade expects back buffers to rest in the "present" state between frames
 		VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
 		pci.queueFamilyIndex = b.family;
-		VkCommandPool pool;
-		CHECK(device_fn<PFN_vkCreateCommandPool>("vkCreateCommandPool")(b.device, &pci, nullptr, &pool));
+		CHECK(device_fn<PFN_vkCreateCommandPool>("vkCreateCommandPool")(b.device, &pci, nullptr, &b.pool));
 		VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-		cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+		cai.commandPool = b.pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
 		VkCommandBuffer cb;
 		CHECK(device_fn<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(b.device, &cai, &cb));
 		VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-		device_fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(cb, &bi);
+		CHECK(device_fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(cb, &bi));
 		VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
 		barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 		barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; barrier.image = b.image;
 		barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 		device_fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-		device_fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cb);
+		CHECK(device_fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cb));
 		VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
 		CHECK(device_fn<PFN_vkQueueSubmit>("vkQueueSubmit")(b.queue, 1, &si, VK_NULL_HANDLE));
-		device_fn<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(b.queue);
+		CHECK(device_fn<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(b.queue));
 
 		b.swapchain_impl->_override_image = b.image;
 		// the runtime bound its render targets to the real swap chain images when the swap chain was created: rebuild them for the imported image
@@ -240,14 +263,21 @@ static void apply_pending(reshade::vulkan::object_data<VK_OBJECT_TYPE_SWAPCHAIN_
 	s_overlay_open = rt->overlay_visible();
 }
 
+bool macshade_legacy_metal_sync()
+{
+	static const bool legacy = std::getenv("MACSHADE_LEGACY_METAL_SYNC") != nullptr;
+	return legacy;
+}
+
 /// Runs ReShade on one frame that is stored in `io_surface` (BGRA8, width x height). The surface is modified in place.
 /// `layer` is a detached CAMetalLayer of the same size. Returns false if the bridge is unavailable.
-bool macshade_bridge_process(uint32_t width, uint32_t height, void *layer, void *io_surface)
+bool macshade_bridge_process(uint32_t width, uint32_t height, void *layer, void *io_surface, const char *path)
 {
 	Bridge &b = s_bridge;
 	if (b.failed) return false;
-	if (b.initialized && (b.width != width || b.height != height)) { teardown(); }
-	if (!b.initialized)
+	if (b.initialized && (b.width != width || b.height != height || b.pipelined)) { teardown(); }
+	const bool first_frame = !b.initialized;
+	if (first_frame)
 	{
 		if (!create(width, height, layer, io_surface)) { teardown(); s_bridge.failed = true; return false; }
 		s_bridge.initialized = true;
@@ -264,9 +294,32 @@ bool macshade_bridge_process(uint32_t width, uint32_t height, void *layer, void 
 	const auto t1 = now();
 
 	reshade::vulkan::object_data<VK_OBJECT_TYPE_QUEUE> *const queue_impl = b.device_impl->get_private_data_for_object<VK_OBJECT_TYPE_QUEUE>(b.queue);
-	if (queue_impl != nullptr) queue_impl->flush_immediate_command_list();
+	// A full queue idle inserts a second (empty) MoltenVK submission every frame.
+	// On the private Metal bridge, wait directly on the effect list's own fence.
+	// Never guess which fence an empty flush belongs to, e.g. after a screenshot.
+	const bool metal = path != nullptr && (std::strcmp(path, "metal-sync") == 0 || std::strcmp(path, "metal4-sync") == 0);
+	const auto wait = metal && !macshade_legacy_metal_sync() ? device_fn<PFN_vkWaitForFences>("vkWaitForFences") : nullptr;
+	VkFence submitted = VK_NULL_HANDLE;
+	if (queue_impl != nullptr)
+	{
+		auto *const list = static_cast<reshade::vulkan::command_list_immediate_impl *>(queue_impl->get_immediate_command_list());
+		if (wait && list)
+		{
+			if (!list->flush_with_fence(submitted)) { b.failed = true; return false; }
+		}
+		else queue_impl->flush_immediate_command_list();
+	}
 	const auto t2 = now();
-	device_fn<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(b.queue);
+	if (submitted != VK_NULL_HANDLE)
+	{
+		constexpr uint64_t timeout_ns = 5'000'000'000;
+		if (!frame_result(wait(b.device, 1, &submitted, VK_TRUE, timeout_ns), "Metal effect fence", 0)) return false;
+	}
+	else
+	{
+		CHECK(device_fn<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(b.queue));
+	}
+	if (first_frame) reshade::log::message(reshade::log::level::info, "MACSHADE_PATH=%s", path);
 	if (stats)
 	{
 		const auto t3 = now();
@@ -302,12 +355,12 @@ namespace
 	}
 
 	/// Records "copy src -> dst" for a whole image. `work` rests in the present layout between jobs (what ReShade expects of a back buffer), the frames stay in GENERAL.
-	void record_copy(VkCommandBuffer cb, VkImage src, VkImage dst, bool work_is_dst, uint32_t width, uint32_t height, VkImage depth_src = VK_NULL_HANDLE, VkImage depth_dst = VK_NULL_HANDLE, int query = -1, int32_t src_x = 0, int32_t src_y = 0)
+	bool record_copy(VkCommandBuffer cb, VkImage src, VkImage dst, bool work_is_dst, uint32_t width, uint32_t height, VkImage depth_src = VK_NULL_HANDLE, VkImage depth_dst = VK_NULL_HANDLE, int query = -1, int32_t src_x = 0, int32_t src_y = 0)
 	{
 		const VkImage work = work_is_dst ? dst : src;
 		const VkImageLayout work_layout = work_is_dst ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 		VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-		device_fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(cb, &bi);
+		CHECK(device_fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(cb, &bi));
 		const bool timed = query >= 0 && s_bridge.qpool != VK_NULL_HANDLE;   // query = first of the slot's four; the in-copy (even index) resets them
 		if (timed)
 		{
@@ -329,7 +382,8 @@ namespace
 			device_fn<PFN_vkCmdCopyImage>("vkCmdCopyImage")(cb, depth_src, VK_IMAGE_LAYOUT_GENERAL, depth_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &depth_region);
 			image_barrier(cb, depth_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 		}
-		device_fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cb);
+		CHECK(device_fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cb));
+		return true;
 	}
 
 	bool create_pipeline_resources(void *const io_surfaces[3], void *const depth_surfaces[3])
@@ -404,7 +458,7 @@ namespace
 		cai.commandBufferCount = 1;
 		CHECK(device_fn<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(b.device, &cai, &cb));
 		VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-		device_fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(cb, &bi);
+		CHECK(device_fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(cb, &bi));
 		for (VkImage f : b.frames) image_barrier(cb, f, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 		image_barrier(cb, b.work, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 		if (b.depth)
@@ -412,10 +466,10 @@ namespace
 			for (VkImage f : b.depth_frames) image_barrier(cb, f, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 			image_barrier(cb, b.depth_work, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 		}
-		device_fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cb);
+		CHECK(device_fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cb));
 		VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
 		CHECK(device_fn<PFN_vkQueueSubmit>("vkQueueSubmit")(b.queue, 1, &si, VK_NULL_HANDLE));
-		device_fn<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(b.queue);
+		CHECK(device_fn<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(b.queue));
 		return true;
 	}
 }
@@ -447,6 +501,8 @@ bool macshade_bridge_pipeline_init(uint32_t width, uint32_t height, void *layer,
 	return true;
 }
 
+bool macshade_bridge_pipeline_failed() { return s_bridge.failed; }
+
 /// The screen filter hands in its display surfaces: the processed frame is then copied straight into one of them (see pipeline_submit_to) instead of back into the ring frame.
 bool macshade_bridge_pipeline_set_outputs(void *const surfaces[], int count)
 {
@@ -466,12 +522,12 @@ bool macshade_bridge_pipeline_set_outputs(void *const surfaces[], int count)
 	VkCommandBuffer cb;
 	CHECK(device_fn<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(b.device, &cai, &cb));
 	VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	device_fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(cb, &bi);
+	CHECK(device_fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(cb, &bi));
 	for (int i = 0; i < count; ++i) image_barrier(cb, b.out_frames[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-	device_fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cb);
+	CHECK(device_fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cb));
 	VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
 	CHECK(device_fn<PFN_vkQueueSubmit>("vkQueueSubmit")(b.queue, 1, &si, VK_NULL_HANDLE));
-	device_fn<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(b.queue);
+	if (!frame_result(device_fn<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(b.queue), "display image wait", 0)) return false;
 	device_fn<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(b.device, b.pool, 1, &cb);
 	b.out_count = count;
 	return true;
@@ -482,7 +538,7 @@ bool macshade_bridge_pipeline_set_outputs(void *const surfaces[], int count)
 int macshade_bridge_pipeline_import_source(void *surface, uint32_t id, uint32_t width, uint32_t height)
 {
 	Bridge &b = s_bridge;
-	if (!b.initialized || !b.pipelined) return -1;
+	if (b.failed || !b.initialized || !b.pipelined) return -1;
 	for (int i = 0; i < b.src_count; ++i) if (b.src_ids[i] == id && b.src_w[i] == width && b.src_h[i] == height) return i;
 	if (b.src_count >= 8) return -1;
 	VkImportMetalIOSurfaceInfoEXT import_info = { VK_STRUCTURE_TYPE_IMPORT_METAL_IO_SURFACE_INFO_EXT };
@@ -495,12 +551,29 @@ int macshade_bridge_pipeline_import_source(void *surface, uint32_t id, uint32_t 
 	VkCommandBuffer cb;
 	if (device_fn<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(b.device, &cai, &cb) < 0) { device_fn<PFN_vkDestroyImage>("vkDestroyImage")(b.device, image, nullptr); return -1; }
 	VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	device_fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(cb, &bi);
-	image_barrier(cb, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-	device_fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cb);
-	VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-	device_fn<PFN_vkQueueSubmit>("vkQueueSubmit")(b.queue, 1, &si, VK_NULL_HANDLE);
-	device_fn<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(b.queue);
+	VkResult result = device_fn<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(cb, &bi);
+	if (result == VK_SUCCESS)
+	{
+		image_barrier(cb, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+		result = device_fn<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(cb);
+	}
+	if (result == VK_SUCCESS)
+	{
+		VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+		result = device_fn<PFN_vkQueueSubmit>("vkQueueSubmit")(b.queue, 1, &si, VK_NULL_HANDLE);
+	}
+	if (result != VK_SUCCESS)   // not submitted: safe to discard and use the Metal input copy
+	{
+		device_fn<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(b.device, b.pool, 1, &cb);
+		device_fn<PFN_vkDestroyImage>("vkDestroyImage")(b.device, image, nullptr);
+		reshade::log::message(reshade::log::level::warning, "Bridge: capture image import failed (%d).", (int)result);
+		return -1;
+	}
+	if (!frame_result(device_fn<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(b.queue), "capture image wait", b.src_count))
+	{
+		b.src_images[b.src_count] = image;   // leave both resources alive until teardown
+		return -1;
+	}
 	device_fn<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(b.device, b.pool, 1, &cb);
 	const int index = b.src_count++;
 	b.src_images[index] = image; b.src_ids[index] = id; b.src_w[index] = width; b.src_h[index] = height;
@@ -517,12 +590,16 @@ void macshade_bridge_pipeline_clear_sources()
 }
 
 /// Waits for the job of `slot` (if one is running).
-void macshade_bridge_pipeline_wait(int slot)
+bool macshade_bridge_pipeline_wait(int slot)
 {
 	Bridge &b = s_bridge;
-	if (!b.initialized || !b.pending[slot]) return;
-	device_fn<PFN_vkWaitForFences>("vkWaitForFences")(b.device, 1, &b.fence[slot], VK_TRUE, UINT64_MAX);
-	device_fn<PFN_vkResetFences>("vkResetFences")(b.device, 1, &b.fence[slot]);
+	if (b.failed) return false;
+	if (!b.initialized || !b.pending[slot]) return true;
+	// A stalled device must not wedge the game. Stop using the ring on failure,
+	// keeping all outstanding resources alive rather than recycling an unfinished slot.
+	constexpr uint64_t timeout_ns = 5'000'000'000;
+	if (!frame_result(device_fn<PFN_vkWaitForFences>("vkWaitForFences")(b.device, 1, &b.fence[slot], VK_TRUE, timeout_ns), "vkWaitForFences", slot)) return false;
+	if (!frame_result(device_fn<PFN_vkResetFences>("vkResetFences")(b.device, 1, &b.fence[slot]), "vkResetFences", slot)) return false;
 	b.pending[slot] = false;
 	if (b.qpool != VK_NULL_HANDLE)
 	{
@@ -531,7 +608,7 @@ void macshade_bridge_pipeline_wait(int slot)
 		int qr = VK_SUCCESS;
 		qr = get(b.device, b.qpool, slot * 4, 4, sizeof t, t, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
 		static int shown = 0; if (shown++ < 3) reshade::log::message(reshade::log::level::info, "Bridge timestamps: result %d, %llu %llu %llu %llu, period %.3f ns", qr, (unsigned long long)t[0], (unsigned long long)t[1], (unsigned long long)t[2], (unsigned long long)t[3], b.ts_ns);
-		if (qr == VK_SUCCESS && t[3] >= t[0])
+		if (qr == VK_SUCCESS && t[0] <= t[1] && t[1] <= t[2] && t[2] <= t[3])
 		{
 			const double k = b.ts_ns * 1e-6;   // ticks -> ms
 			b.ts_sum[0] += (t[1] - t[0]) * k; b.ts_sum[1] += (t[2] - t[1]) * k; b.ts_sum[2] += (t[3] - t[2]) * k; b.ts_sum[3] += (t[3] - t[0]) * k;
@@ -542,11 +619,16 @@ void macshade_bridge_pipeline_wait(int slot)
 			}
 		}
 	}
+	return true;
 }
 
-void macshade_bridge_pipeline_drain() { for (int i = 0; i < 3; ++i) macshade_bridge_pipeline_wait(i); }
+bool macshade_bridge_pipeline_drain()
+{
+	for (int i = 0; i < 3; ++i)
+		if (!macshade_bridge_pipeline_wait(i)) return false;
+	return true;
+}
 
-/// Submits the effects for the frame in `slot` (the GL side guarantees the frame is complete): frame -> work image, ReShade, work image -> frame. Does not wait.
 /// True when the effects in use read the depth buffer and the bridge can supply one.
 bool macshade_bridge_pipeline_uses_depth()
 {
@@ -554,30 +636,30 @@ bool macshade_bridge_pipeline_uses_depth()
 	return b.initialized && b.depth && reshade::is_effect_runtime_using_depth(b.swapchain_impl);
 }
 
-void macshade_bridge_pipeline_submit_to(int slot, bool with_depth, int out, int source, int source_x, int source_y);
-void macshade_bridge_pipeline_submit(int slot, bool with_depth) { macshade_bridge_pipeline_submit_to(slot, with_depth, -1, -1, 0, 0); }
+bool macshade_bridge_pipeline_submit(int slot, bool with_depth) { return macshade_bridge_pipeline_submit_to(slot, with_depth, -1, -1, 0, 0); }
 
 /// `out` >= 0: the result goes into that display surface (set_outputs), otherwise back into the ring frame of `slot`.
-void macshade_bridge_pipeline_submit_to(int slot, bool with_depth, int out, int source, int source_x, int source_y)
+bool macshade_bridge_pipeline_submit_to(int slot, bool with_depth, int out, int source, int source_x, int source_y)
 {
 	Bridge &b = s_bridge;
-	if (!b.initialized) return;
-	macshade_bridge_pipeline_wait(slot);
+	if (!b.initialized || !b.pipelined || !macshade_bridge_pipeline_wait(slot)) return false;
 	const auto reset = device_fn<PFN_vkResetCommandBuffer>("vkResetCommandBuffer");
 	const auto submit = device_fn<PFN_vkQueueSubmit>("vkQueueSubmit");
-	reset(b.cb_in[slot], 0); reset(b.cb_out[slot], 0);
+	if (!frame_result(reset(b.cb_in[slot], 0), "reset copy-in", slot) ||
+		!frame_result(reset(b.cb_out[slot], 0), "reset copy-out", slot)) return false;
 	const VkImage depth_src = with_depth && b.depth ? b.depth_frames[slot] : VK_NULL_HANDLE;
-	record_copy(b.cb_in[slot], source >= 0 && source < b.src_count ? b.src_images[source] : b.frames[slot], b.work, true, b.width, b.height, depth_src, b.depth_work, slot * 4, source >= 0 ? source_x : 0, source >= 0 ? source_y : 0);
-	record_copy(b.cb_out[slot], b.work, out >= 0 && out < b.out_count ? b.out_frames[out] : b.frames[slot], false, b.width, b.height, VK_NULL_HANDLE, VK_NULL_HANDLE, slot * 4);
-	VkSubmitInfo in = { VK_STRUCTURE_TYPE_SUBMIT_INFO }; in.commandBufferCount = 1; in.pCommandBuffers = &b.cb_in[slot];
-	submit(b.queue, 1, &in, VK_NULL_HANDLE);
+	if (!record_copy(b.cb_in[slot], source >= 0 && source < b.src_count ? b.src_images[source] : b.frames[slot], b.work, true, b.width, b.height, depth_src, b.depth_work, slot * 4, source >= 0 ? source_x : 0, source >= 0 ? source_y : 0) ||
+		!record_copy(b.cb_out[slot], b.work, out >= 0 && out < b.out_count ? b.out_frames[out] : b.frames[slot], false, b.width, b.height, VK_NULL_HANDLE, VK_NULL_HANDLE, slot * 4))
+	{
+		b.failed = true;
+		return false;
+	}
+	if (!submit_copy(submit, slot, false)) return false;
 	apply_pending(b.swapchain_impl);
 	reshade::present_effect_runtime(b.swapchain_impl);
 	if (reshade::runtime *const rt = effect_runtime_of(b.swapchain_impl)) s_overlay_open = rt->overlay_visible();
 	if (const auto queue_impl = b.device_impl->get_private_data_for_object<VK_OBJECT_TYPE_QUEUE>(b.queue)) queue_impl->flush_immediate_command_list();
-	VkSubmitInfo outInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO }; outInfo.commandBufferCount = 1; outInfo.pCommandBuffers = &b.cb_out[slot];
-	submit(b.queue, 1, &outInfo, b.fence[slot]);
-	b.pending[slot] = true;
+	return submit_copy(submit, slot, true);
 }
 
 /// True when ReShade would draw nothing this frame (no active effect, overlay closed, no statistics; the FPS counter alone is left to the caller, see `fps_only`) and no key was pressed since the last

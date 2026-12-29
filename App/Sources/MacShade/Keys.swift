@@ -14,6 +14,17 @@ struct KeyBinding: Codable, Hashable {
     static let home = KeyBinding(vk: 0x24)
     static let f12 = KeyBinding(vk: 0x7B)
     static let end = KeyBinding(vk: 0x23)
+
+    enum Recording: Equatable {
+        case cancelled, unsupported, conflict, accepted(KeyBinding)
+    }
+
+    static func record(code: UInt16, modifiers: NSEvent.ModifierFlags, conflicts: [KeyBinding]) -> Recording {
+        if code == 53 { return .cancelled }
+        guard !modifiers.contains(.command), let vk = KeyNames.macToVK[code] else { return .unsupported }
+        let candidate = KeyBinding(vk: vk, ctrl: modifiers.contains(.control), shift: modifiers.contains(.shift), alt: modifiers.contains(.option))
+        return conflicts.contains(candidate) ? .conflict : .accepted(candidate)
+    }
 }
 
 enum KeyNames {
@@ -29,7 +40,7 @@ enum KeyNames {
         114: 0x2D, 115: 0x24, 116: 0x21, 117: 0x2E, 118: 0x73, 119: 0x23, 120: 0x71, 121: 0x22, 122: 0x70, 123: 0x25, 124: 0x27, 125: 0x28, 126: 0x26,
     ]
     static let special: [Int: String] = [
-        0x24: "Home", 0x23: "End", 0x21: "PgUp", 0x22: "PgDn", 0x2D: "Ins", 0x2E: "Del", 0x08: "Backspace", 0x09: "Tab", 0x0D: "Return", 0x1B: "Esc", 0x20: "Space",
+        0x24: "Home (Fn + ←)", 0x23: "End (Fn + →)", 0x21: "PgUp", 0x22: "PgDn", 0x2D: "Ins", 0x2E: "Del", 0x08: "Backspace", 0x09: "Tab", 0x0D: "Return", 0x1B: "Esc", 0x20: "Space",
         0x25: "←", 0x26: "↑", 0x27: "→", 0x28: "↓", 0x2C: "F13", 0x91: "F14", 0x13: "F15",
         0xBB: "=", 0xBD: "-", 0xBC: ",", 0xBE: ".", 0xBA: ";", 0xBF: "/", 0xC0: "`", 0xDB: "[", 0xDD: "]", 0xDC: "\\", 0xDE: "'",
     ]
@@ -46,33 +57,67 @@ enum KeyNames {
 struct KeyRecorder: View {
     let title: String
     @Binding var binding: KeyBinding
-    @State private var recording = false
+    var conflicts: [KeyBinding] = []
+    var registrationFailed = false
+    @Environment(\.isEnabled) private var isEnabled
     @State private var monitor: Any?
+    @State private var error: String?
+    @State private var hovering = false
+
+    private var recording: Bool { monitor != nil }
+    private var warning: String? {
+        if let error { return error }
+        if conflicts.contains(binding) { return L("Another action already uses this shortcut.") }
+        if registrationFailed { return L("The screen filter could not register this shortcut. Choose another.") }
+        return nil
+    }
 
     var body: some View {
-        let name = Text(LocalizedStringKey(title)).font(.system(size: 15, weight: .bold)).lineLimit(1).fixedSize()
-        let button = Button { recording ? stop() : start() } label: { Text(recording ? L("Press a key … (Esc cancels)") : binding.label).font(.system(size: 13, design: .monospaced)).frame(minWidth: 110) }.buttonStyle(SoftButton(tint: recording ? Theme.accent : Theme.text))
-        return ViewThatFits(in: .horizontal) {   // side by side when there is room (settings), else the name above the key (inspector)
-            HStack { name; Spacer(minLength: 8); button }
-            VStack(alignment: .leading, spacing: 6) { name; button }
+        let name = Text(LocalizedStringKey(title)).font(.system(size: 15, weight: .bold)).accessibilityHidden(true)
+        let value = recording ? L("Press a key … (Esc cancels)") : binding.label
+        let button = Button(action: start) {
+            Text(value).font(.system(size: 13, design: .monospaced)).frame(minWidth: 110)
         }
+        .buttonStyle(SoftButton(tint: recording ? Theme.accent : Theme.text))
+        .accessibilityLabel(L(title)).accessibilityValue(value)
+        .onHover { hovering = $0 }
+        return VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack { name.fixedSize(); Spacer(minLength: 8); button.fixedSize() }
+                VStack(alignment: .leading, spacing: 6) { name; button }
+            }
+            if let warning {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onDisappear(perform: stop)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in stop() }
+        .onChange(of: isEnabled) { enabled in if !enabled { stop() } }
+        .onChange(of: conflicts) { _ in stop(); error = nil }
+        .onChange(of: binding) { _ in stop(); error = nil }
     }
 
     private func start() {
-        recording = true
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if event.keyCode == 53 { stop(); return nil }   // Esc cancels
-            if let vk = KeyNames.macToVK[event.keyCode] {
-                let f = event.modifierFlags
-                binding = KeyBinding(vk: vk, ctrl: f.contains(.control), shift: f.contains(.shift), alt: f.contains(.option))
-                stop()
+        guard !recording else { stop(); return }
+        error = nil
+        // A click anywhere else (including on a second recorder) must end this recording first.
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { event in
+            if event.type == .leftMouseDown && hovering { return event }  // the button cancels on mouse-up
+            stop()
+            guard event.type == .keyDown else { return event }
+            switch KeyBinding.record(code: event.keyCode, modifiers: event.modifierFlags, conflicts: conflicts) {
+            case .cancelled: break
+            case .unsupported: error = L("Use a supported key, optionally with Control, Shift or Option. ⌘ is unavailable.")
+            case .conflict: error = L("Another action already uses this shortcut.")
+            case .accepted(let key): binding = key
             }
             return nil
         }
     }
     private func stop() {
-        recording = false
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
+        guard let token = monitor else { return }
+        NSEvent.removeMonitor(token)
+        self.monitor = nil
     }
 }

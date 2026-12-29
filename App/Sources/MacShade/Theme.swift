@@ -28,7 +28,7 @@ struct GameTile: View {
     var path: String? = nil
     var size: CGFloat = 40
     var body: some View {
-        if let path {
+        if let path, FileManager.default.fileExists(atPath: path) {
             Image(nsImage: gameIcon(path)).resizable().interpolation(.high).frame(width: size, height: size)
         } else {
             let c = Theme.tint(name)

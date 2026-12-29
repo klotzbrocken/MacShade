@@ -17,6 +17,8 @@
 extern "C" { void glGenVertexArrays(GLsizei, GLuint *); void glBindVertexArray(GLuint); void glDeleteVertexArrays(GLsizei, const GLuint *); }
 #define GL_VERTEX_ARRAY_BINDING 0x85B5
 #include "dll_log.hpp"
+#include "process_lifetime.hpp"
+#include "vk_bridge_mac.hpp"
 #import <objc/runtime.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreText/CoreText.h>
@@ -27,15 +29,7 @@ extern "C" { void glGenVertexArrays(GLsizei, GLuint *); void glBindVertexArray(G
 #include <cstring>
 
 extern bool g_app_uses_vulkan;
-bool macshade_bridge_process(uint32_t width, uint32_t height, void *layer, void *io_surface);
-void macshade_bridge_reset();
-bool macshade_bridge_is_idle(bool *fps_only);
 void macshade_frame_limit();
-bool macshade_bridge_pipeline_init(uint32_t width, uint32_t height, void *layer, void *const io_surfaces[3], void *const depth_surfaces[3]);
-bool macshade_bridge_pipeline_uses_depth();
-void macshade_bridge_pipeline_submit(int slot, bool with_depth);
-void macshade_bridge_pipeline_wait(int slot);
-void macshade_bridge_pipeline_drain();
 void macshade_set_window_override(void *surface_handle, void *window);
 
 #define INTERPOSE(replacement, replacee) \
@@ -127,8 +121,10 @@ namespace
 		if (error != kCGLNoError) { reshade::log::message(reshade::log::level::error, "Bridge: CGLTexImageIOSurface2D failed (%d).", (int)error); return false; }
 
 		glGenFramebuffers(1, &s.fbo);
-		GLint previous_fbo = 0;
-		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_fbo);
+		GLint previous_fbo = 0, previous_read = 0, previous_rb = 0;
+		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_fbo);
+		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read);
+		glGetIntegerv(GL_RENDERBUFFER_BINDING, &previous_rb);
 		glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE_ARB, s.texture, 0);
 		const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
@@ -145,7 +141,9 @@ namespace
 		glGenFramebuffers(1, &s.orig_fbo);
 		glBindFramebuffer(GL_FRAMEBUFFER, s.orig_fbo);
 		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, s.orig_rb);
-		glBindFramebuffer(GL_FRAMEBUFFER, previous_fbo);
+		glBindRenderbuffer(GL_RENDERBUFFER, previous_rb);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous_fbo);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_read);
 		if (status != GL_FRAMEBUFFER_COMPLETE) { reshade::log::message(reshade::log::level::error, "Bridge: framebuffer incomplete (0x%x).", status); return false; }
 
 		// A detached layer: the bridge's Vulkan swap chain is created on it but never shown
@@ -163,13 +161,39 @@ namespace
 		return true;
 	}
 
+	// Read and draw selectors belong to the framebuffer. Only change the default
+	// and our own FBOs. Replaying a single selector on a game's MRT FBO would
+	// silently disable its other color outputs. GL_BACK requires glDrawBuffer.
+	struct FramebufferState
+	{
+		GLint read_fbo, draw_fbo, read_buffer, draw_buffer;
+		FramebufferState()
+		{
+			glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+			glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+			if (read_fbo || draw_fbo) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+			glGetIntegerv(GL_DRAW_BUFFER0, &draw_buffer);
+			// The bridge's own color FBOs keep their GL_COLOR_ATTACHMENT0
+			// defaults. Select the back buffer once, only when needed.
+			if (read_buffer != GL_BACK) glReadBuffer(GL_BACK);
+			if (draw_buffer != GL_BACK) glDrawBuffer(GL_BACK);
+		}
+		void restore() const
+		{
+			glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			if (read_buffer != GL_BACK) glReadBuffer(read_buffer);
+			if (draw_buffer != GL_BACK) glDrawBuffer(draw_buffer);
+			if (read_fbo) glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+			if (draw_fbo) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
+		}
+	};
+
 	/// Copies `src_fbo` -> `dst_fbo` (0 = default framebuffer), optionally flipping vertically.
 	void blit(GLuint src_fbo, GLuint dst_fbo, int w, int h, bool flip = true)
 	{
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst_fbo);
-		if (src_fbo == 0) glReadBuffer(GL_BACK); else glReadBuffer(GL_COLOR_ATTACHMENT0);
-		if (dst_fbo == 0) { GLenum back = GL_BACK; glDrawBuffers(1, &back); } else { GLenum a0 = GL_COLOR_ATTACHMENT0; glDrawBuffers(1, &a0); }
 		glBlitFramebuffer(0, 0, w, h, 0, flip ? h : 0, w, flip ? 0 : h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 	}
 
@@ -189,13 +213,15 @@ namespace
 			NSDictionary *props = @{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @(w * 4), (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA') };
 			s.fps_surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
 			if (s.fps_surface == nullptr) return;
-			GLint previous_texture = 0, previous_fbo = 0;
-			glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE_ARB, &previous_texture); glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_fbo);
+			GLint previous_texture = 0, previous_fbo = 0, previous_read = 0;
+			glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE_ARB, &previous_texture); glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_fbo);
+			glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read);
 			glGenTextures(1, &s.fps_tex); glBindTexture(GL_TEXTURE_RECTANGLE_ARB, s.fps_tex);
 			CGLTexImageIOSurface2D(ctx, GL_TEXTURE_RECTANGLE_ARB, GL_RGBA, w, h, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, s.fps_surface, 0);
 			glGenFramebuffers(1, &s.fps_fbo); glBindFramebuffer(GL_FRAMEBUFFER, s.fps_fbo);
 			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE_ARB, s.fps_tex, 0);
-			glBindFramebuffer(GL_FRAMEBUFFER, previous_fbo); glBindTexture(GL_TEXTURE_RECTANGLE_ARB, previous_texture);
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous_fbo); glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_read);
+			glBindTexture(GL_TEXTURE_RECTANGLE_ARB, previous_texture);
 			s.fps_w = w; s.fps_h = h; s.fps_shown = -1;
 		}
 		if (now - s.fps_time >= 0.5 || s.fps_shown < 0)
@@ -223,24 +249,20 @@ namespace
 			}
 		}
 
-		GLint read_fbo, draw_fbo, read_buffer, draw_buffer;
+		const FramebufferState buffers;
 		GLboolean mask[4], scissor = glIsEnabled(GL_SCISSOR_TEST), srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB), blend = glIsEnabled(GL_BLEND);
-		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo); glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
-		glGetIntegerv(GL_READ_BUFFER, &read_buffer); glGetIntegerv(GL_DRAW_BUFFER0, &draw_buffer); glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+		glGetBooleanv(GL_COLOR_WRITEMASK, mask);
 		glDisable(GL_SCISSOR_TEST); glDisable(GL_FRAMEBUFFER_SRGB); glDisable(GL_BLEND); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 		const int margin = 12 * scale, x0 = s.width - margin - s.fps_w, y1 = s.height - margin, y0 = y1 - s.fps_h;
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fps_fbo); glReadBuffer(GL_COLOR_ATTACHMENT0);
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0); { GLenum back = GL_BACK; glDrawBuffers(1, &back); }
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fps_fbo);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 		glBlitFramebuffer(0, 0, s.fps_w, s.fps_h, x0, y0, x0 + s.fps_w, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo); glReadBuffer(read_buffer);
-		GLenum buf = (GLenum)draw_buffer; glDrawBuffers(1, &buf); glColorMask(mask[0], mask[1], mask[2], mask[3]);
+		buffers.restore();
+		glColorMask(mask[0], mask[1], mask[2], mask[3]);
 		if (scissor) glEnable(GL_SCISSOR_TEST); if (srgb) glEnable(GL_FRAMEBUFFER_SRGB); if (blend) glEnable(GL_BLEND);
 	}
 
-	thread_local bool t_in_flush = false;
-
-	/// Runs ReShade on the frame that is about to be presented (does nothing when the bridge is off or unavailable).
-	GLuint s_restore_fbo = 0; int s_restore_w = 0, s_restore_h = 0;
+	struct BackBuffer { GLuint fbo = 0; int width = 0, height = 0; };
 
 	bool pipeline_enabled() { static const bool on = std::getenv("MACSHADE_PIPELINE") != nullptr; return on; }
 
@@ -252,10 +274,17 @@ namespace
 		else { if (!s.ring_apple_fence[i]) glGenFencesAPPLE(1, &s.ring_apple_fence[i]); glSetFenceAPPLE(s.ring_apple_fence[i]); }
 		glFlush();
 	}
-	void fence_wait(ContextState &s, int i)
+	bool fence_wait(ContextState &s, int i)
 	{
-		if (modern_gl()) { if (s.ring_sync[i]) glClientWaitSync(s.ring_sync[i], GL_SYNC_FLUSH_COMMANDS_BIT, 2000000000ull); }
-		else if (s.ring_apple_fence[i]) glFinishFenceAPPLE(s.ring_apple_fence[i]);
+		if (!modern_gl())
+		{
+			if (!s.ring_apple_fence[i]) return false;
+			glFinishFenceAPPLE(s.ring_apple_fence[i]);
+			return true;
+		}
+		if (!s.ring_sync[i]) return false;
+		const GLenum status = glClientWaitSync(s.ring_sync[i], GL_SYNC_FLUSH_COMMANDS_BIT, 2000000000ull);
+		return status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED;
 	}
 
 	bool setup_ring(CGLContextObj ctx, ContextState &s)
@@ -429,7 +458,11 @@ namespace
 	/// Costs two frames of input latency, saves the wait for the GPU in every frame. Returns true when the back buffer now holds a processed frame.
 	bool pipelined_step(CGLContextObj ctx, ContextState &s, bool multisampled)
 	{
-		if (s.ring_surface[0] == nullptr && !setup_ring(ctx, s)) { reshade::log::message(reshade::log::level::error, "Bridge: could not set up the pipeline."); s.failed = true; return false; }
+		if (s.ring_surface[0] == nullptr)
+		{
+			if (!setup_ring(ctx, s)) { reshade::log::message(reshade::log::level::error, "Bridge: could not set up the pipeline."); s.failed = true; return false; }
+			reshade::log::message(reshade::log::level::info, "MACSHADE_PATH=gl-pipeline");
+		}
 		const uint64_t n = s.ring_n++;
 		const int cur = (int)(n % 3);
 		blit(0, s.orig_fbo, s.width, s.height, false);   // the game's own frame, restored after the swap
@@ -440,12 +473,18 @@ namespace
 		if (n >= 1)
 		{
 			const int prev = (int)((n - 1) % 3);
-			fence_wait(s, prev);
-			macshade_bridge_pipeline_submit(prev, s.depth_valid[prev]);
+			// A timeout is not permission for Vulkan to read a surface GL is writing.
+			if (!fence_wait(s, prev))
+			{
+				reshade::log::message(reshade::log::level::error, "Bridge: OpenGL fence did not signal. Stopping the pipeline.");
+				s.failed = true;
+				return false;
+			}
+			if (!macshade_bridge_pipeline_submit(prev, s.depth_valid[prev])) { s.failed = true; return false; }
 		}
 		if (n < 2) return false;
 		const int old = (int)((n - 2) % 3);
-		macshade_bridge_pipeline_wait(old);
+		if (!macshade_bridge_pipeline_wait(old)) { s.failed = true; return false; }
 		if (multisampled) { blit(s.ring_fbo[old], s.resolve_fbo, s.width, s.height, true); blit(s.resolve_fbo, 0, s.width, s.height, false); }
 		else blit(s.ring_fbo[old], 0, s.width, s.height);
 		return true;
@@ -458,12 +497,11 @@ namespace
 	using Clock = std::chrono::steady_clock;
 	inline double ms(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
 
-	void process_frame(CGLContextObj ctx)
+	void process_frame(CGLContextObj ctx, BackBuffer &restore)
 	{
-		s_restore_fbo = 0;
 		static unsigned s_calls = 0;
 		if (++s_calls == 1 || s_calls % 600 == 0) reshade::log::message(reshade::log::level::info, "Bridge: frame hook call #%u (ctx %p).", s_calls, ctx);
-		if (t_in_flush || !bridge_enabled() || ctx == nullptr) return;
+		if (!bridge_enabled()) return;
 		if (s_active_context != nullptr && s_active_context != ctx) return;
 
 		ContextState &s = s_contexts[ctx];
@@ -501,21 +539,22 @@ namespace
 				s_active_context = ctx;
 			}
 
-			{ bool fps_only = false; if (macshade_bridge_is_idle(&fps_only)) { if (s.ring_n != 0) { macshade_bridge_pipeline_drain(); s.ring_n = 0; } if (fps_only) draw_fps_counter(ctx, s); return; } }   // nothing to show (apart from the FPS counter): leave the game's frame untouched
+			bool fps_only = false;
+			if (macshade_bridge_is_idle(&fps_only))
+			{
+				if (s.ring_n != 0 && !macshade_bridge_pipeline_drain()) { s.failed = true; return; }
+				s.ring_n = 0;
+				if (fps_only) draw_fps_counter(ctx, s);
+				return;
+			}
 			// save the GL state the blits touch
-			GLint read_fbo, draw_fbo, read_buffer, draw_buffer;
+			const FramebufferState buffers;
 			GLboolean mask[4], scissor = glIsEnabled(GL_SCISSOR_TEST), srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB), blend = glIsEnabled(GL_BLEND);
-			glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
-			glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
-			glGetIntegerv(GL_READ_BUFFER, &read_buffer);
-			glGetIntegerv(GL_DRAW_BUFFER0, &draw_buffer);
 			glGetBooleanv(GL_COLOR_WRITEMASK, mask);
 			glDisable(GL_SCISSOR_TEST); glDisable(GL_FRAMEBUFFER_SRGB); glDisable(GL_BLEND);
 			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
-			while (glGetError() != GL_NO_ERROR) {}
 			// does the default framebuffer have multiple samples? (then it can only be resolved 1:1, so flip in a second step)
-			glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 			GLint sample_buffers = 0;
 			glGetIntegerv(GL_SAMPLE_BUFFERS, &sample_buffers);
 			Clock::time_point t_pre, t1, t_rs0, t2;
@@ -535,16 +574,13 @@ namespace
 				glFinish();
 				t1 = Clock::now();
 			t_rs0 = Clock::now();
-				processed = macshade_bridge_process(s.width, s.height, (__bridge void *)s.layer, s.surface);
+				processed = macshade_bridge_process(s.width, s.height, (__bridge void *)s.layer, s.surface, "gl-sync");
 			t2 = Clock::now();
 			if (processed) { if (sample_buffers > 0) { blit(s.fbo, s.resolve_fbo, s.width, s.height, true); blit(s.resolve_fbo, 0, s.width, s.height, false); } else blit(s.fbo, 0, s.width, s.height); } // result -> screen
 			else s.failed = true;
 			}
 
-			glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
-			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
-			glReadBuffer(read_buffer);
-			GLenum buf = (GLenum)draw_buffer; glDrawBuffers(1, &buf);
+			buffers.restore();
 			glColorMask(mask[0], mask[1], mask[2], mask[3]);
 			if (scissor) glEnable(GL_SCISSOR_TEST);
 			if (srgb) glEnable(GL_FRAMEBUFFER_SRGB);
@@ -555,24 +591,22 @@ namespace
 					const auto t3 = Clock::now();
 					s_stats.pre += ms(t0, t_pre); s_stats.wait += ms(t_pre, t1); s_stats.rs += ms(t_rs0, t2); s_stats.post += ms(t2, t3);
 				}
-				if (processed) { s_restore_fbo = s.orig_fbo; s_restore_w = s.width; s_restore_h = s.height; }
+			if (processed) restore = { s.orig_fbo, s.width, s.height };
 		}
 	}
 
 	/// After the swap, put the game's own (unprocessed) frame back into the new back buffer, so games that do not redraw everything every frame never see ReShade's output.
-	void restore_back_buffer(CGLContextObj ctx)
+	void restore_back_buffer(const BackBuffer &restore)
 	{
-		if (s_restore_fbo == 0) return;
-		GLint read_fbo, draw_fbo, read_buffer, draw_buffer;
+		if (restore.fbo == 0) return;
+		const FramebufferState buffers;
 		GLboolean mask[4], scissor = glIsEnabled(GL_SCISSOR_TEST), srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB), blend = glIsEnabled(GL_BLEND);
-		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo); glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
-		glGetIntegerv(GL_READ_BUFFER, &read_buffer); glGetIntegerv(GL_DRAW_BUFFER0, &draw_buffer); glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+		glGetBooleanv(GL_COLOR_WRITEMASK, mask);
 		glDisable(GL_SCISSOR_TEST); glDisable(GL_FRAMEBUFFER_SRGB); glDisable(GL_BLEND); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-		blit(s_restore_fbo, 0, s_restore_w, s_restore_h, false);
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo); glReadBuffer(read_buffer);
-		GLenum buf = (GLenum)draw_buffer; glDrawBuffers(1, &buf); glColorMask(mask[0], mask[1], mask[2], mask[3]);
+		blit(restore.fbo, 0, restore.width, restore.height, false);
+		buffers.restore();
+		glColorMask(mask[0], mask[1], mask[2], mask[3]);
 		if (scissor) glEnable(GL_SCISSOR_TEST); if (srgb) glEnable(GL_FRAMEBUFFER_SRGB); if (blend) glEnable(GL_BLEND);
-		s_restore_fbo = 0;
 	}
 
 	void note_flush(Clock::time_point flush_start)
@@ -590,18 +624,31 @@ namespace
 		}
 	}
 
+	// ReShade owns one GL bridge. Pass through nested AppKit flushes and
+	// parallel contexts without blocking the application's rendering thread.
+	std::atomic_flag s_flushing = ATOMIC_FLAG_INIT;
+	template <typename Flush>
+	CGLError flush(CGLContextObj ctx, Flush original)
+	{
+		if (!ctx || ctx != CGLGetCurrentContext() || macshade::process_exiting.load() ||
+			s_flushing.test_and_set(std::memory_order_acquire)) return original();
+		struct Guard { ~Guard() { s_flushing.clear(std::memory_order_release); } } guard;
+		macshade_frame_limit();
+		if (macshade::process_exiting.load()) return original();
+		BackBuffer restore;
+		process_frame(ctx, restore);
+		const auto tf = Clock::now();
+		const CGLError result = original();
+		if (!macshade::process_exiting.load() && ctx == CGLGetCurrentContext())
+		{
+			if (result == kCGLNoError) restore_back_buffer(restore);
+			note_flush(tf);
+		}
+		return result;
+	}
 	CGLError my_CGLFlushDrawable(CGLContextObj ctx)
 	{
-		if (t_in_flush) return CGLFlushDrawable(ctx);   // called from inside flushBuffer: already handled by the outer hook
-		macshade_frame_limit();
-		process_frame(ctx);
-		t_in_flush = true;
-		const auto tf = Clock::now();
-		const CGLError result = CGLFlushDrawable(ctx);
-		t_in_flush = false;
-		restore_back_buffer(ctx);
-		note_flush(tf);
-		return result;
+		return flush(ctx, [ctx] { return CGLFlushDrawable(ctx); });
 	}
 	INTERPOSE(my_CGLFlushDrawable, CGLFlushDrawable);
 
@@ -609,14 +656,10 @@ namespace
 	void (*s_original_flush_buffer)(id, SEL) = nullptr;
 	void hooked_flush_buffer(id self, SEL cmd)
 	{
-		macshade_frame_limit();
-		process_frame([static_cast<NSOpenGLContext *>(self) CGLContextObj]);
-		t_in_flush = true;
-		const auto tf = Clock::now();
-		s_original_flush_buffer(self, cmd);
-		t_in_flush = false;
-		restore_back_buffer([static_cast<NSOpenGLContext *>(self) CGLContextObj]);
-		note_flush(tf);
+		flush([static_cast<NSOpenGLContext *>(self) CGLContextObj], [&] {
+			s_original_flush_buffer(self, cmd);
+			return kCGLNoError;
+		});
 	}
 	__attribute__((constructor)) void install_flush_hook()
 	{

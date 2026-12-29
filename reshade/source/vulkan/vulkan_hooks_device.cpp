@@ -4,6 +4,9 @@
  */
 
 #include "vulkan_hooks.hpp"
+#if defined(__APPLE__)
+#include "process_lifetime.hpp"
+#endif
 #include "vulkan_impl_device.hpp"
 #include "vulkan_impl_command_queue.hpp"
 #include "vulkan_impl_swapchain.hpp"
@@ -776,10 +779,15 @@ VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkS
 {
 	assert(pSubmits != nullptr || submitCount == 0);
 
+#if defined(__APPLE__)
+	if (macshade::process_exiting.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
+#endif
 	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(queue));
+	if (device_impl == nullptr) return VK_ERROR_DEVICE_LOST;
 
 #if RESHADE_ADDON
 	reshade::vulkan::command_queue_impl *const queue_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_QUEUE>(queue);
+	if (queue_impl == nullptr) return VK_ERROR_DEVICE_LOST;
 
 	const std::unique_lock<std::recursive_mutex> lock(queue_impl->_mutex);
 
@@ -807,10 +815,15 @@ VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t submitCount, const Vk
 {
 	assert(pSubmits != nullptr || submitCount == 0);
 
+#if defined(__APPLE__)
+	if (macshade::process_exiting.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
+#endif
 	reshade::vulkan::device_impl *const device_impl = g_vulkan_devices.at(dispatch_key_from_handle(queue));
+	if (device_impl == nullptr) return VK_ERROR_DEVICE_LOST;
 
 #if RESHADE_ADDON
 	reshade::vulkan::command_queue_impl *const queue_impl = device_impl->get_private_data_for_object<VK_OBJECT_TYPE_QUEUE>(queue);
+	if (queue_impl == nullptr) return VK_ERROR_DEVICE_LOST;
 
 	const std::unique_lock<std::recursive_mutex> lock(queue_impl->_mutex);
 

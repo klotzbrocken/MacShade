@@ -756,6 +756,20 @@ void reshade::runtime::on_present()
 		}
 	}
 
+#ifdef __APPLE__
+	// MacShade: report state transitions only. A hooked swapchain alone does
+	// not mean an effect has been loaded or drawn.
+	const int state = is_loading() ? 0 : (_preset_is_incomplete || !_last_reload_successful) ? 1 :
+		_macshade_technique_rendered ? 2 : 3;
+	if (_macshade_last_state != state)
+	{
+		_macshade_last_state = state;
+		log::message(log::level::info, "MACSHADE_EFFECTS=%s",
+			state == 0 ? "loading" : state == 1 ? "error" : state == 2 ? "active" : "off");
+	}
+	_macshade_technique_rendered = false;
+#endif
+
 	if (_should_save_screenshot)
 		save_screenshot(_screenshot_save_before ? "After" : nullptr);
 
@@ -4051,6 +4065,9 @@ void reshade::runtime::render_effects(api::command_list *cmd_list, api::resource
 		}
 
 		render_technique(tech, cmd_list, back_buffer_resource, rtv, rtv_srgb, permutation_index);
+#ifdef __APPLE__
+		_macshade_technique_rendered = true;
+#endif
 
 		if (tech.time_left > 0)
 		{

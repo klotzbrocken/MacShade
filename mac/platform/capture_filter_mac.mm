@@ -18,6 +18,9 @@
 #import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include "dll_log.hpp"
+#include "logging_mac.hpp"
+#include "filter_options_mac.hpp"
+#include "vk_bridge_mac.hpp"
 #include <filesystem>
 extern std::filesystem::path g_target_executable_path;   // dll_main_mac.cpp: ReShade names screenshots after it
 #include <atomic>
@@ -26,22 +29,11 @@ extern std::filesystem::path g_target_executable_path;   // dll_main_mac.cpp: Re
 #include <cstring>
 #include <string>
 
-bool macshade_bridge_process(uint32_t width, uint32_t height, void *layer, void *io_surface);
 void macshade_set_window_override(void *surface_handle, void *window);
 void macshade_bridge_set_overlay(bool open);
 bool macshade_bridge_overlay_open();
-bool macshade_bridge_is_idle(bool *fps_only);
 void macshade_bridge_toggle_effects();
 void macshade_bridge_request_screenshot();
-void macshade_frame_limit();
-bool macshade_bridge_pipeline_init(uint32_t width, uint32_t height, void *layer, void *const io_surfaces[3], void *const depth_surfaces[3]);
-void macshade_bridge_pipeline_submit(int slot, bool with_depth);
-void macshade_bridge_pipeline_submit_to(int slot, bool with_depth, int out, int source, int source_x, int source_y);
-int macshade_bridge_pipeline_import_source(void *surface, uint32_t id, uint32_t width, uint32_t height);
-void macshade_bridge_pipeline_clear_sources();
-bool macshade_bridge_pipeline_set_outputs(void *const surfaces[], int count);
-void macshade_bridge_pipeline_wait(int slot);
-void macshade_bridge_pipeline_drain();
 
 namespace
 {
@@ -69,8 +61,10 @@ namespace
 @property HotKey overlayKey, effectsKey, screenshotKey;
 @property double captureScale;
 @property BOOL dynamicResolution;   // the capture size follows the load: 100 %, 90 %, 75 % (not with a fixed half resolution)
+@property int exitStatus;
 - (void)start;
 - (void)hotkey:(UInt32)which;
+- (void)failFilter:(const char *)reason;
 @end
 
 static MSFilterController *s_controller = nil;
@@ -113,13 +107,13 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 	BOOL _extraLogged;
 	CGFloat _pixelScale;   // pixels per point as ScreenCaptureKit reports it for the filter (macOS 14 and later), 0 = not known
 	BOOL _hotkeysOn; EventHotKeyRef _hotkeyRefs[3];
-	BOOL _bypass, _bypassEnabled; int _idleTicks; NSDate *_noBypassUntil;   // effects off: the game runs unfiltered, the capture is stopped
+	BOOL _bypass, _bypassEnabled, _idleCheckPending; int _idleTicks; NSDate *_noBypassUntil;   // effects off: the game runs unfiltered, the capture is stopped
 	// statistics, logged every few seconds
 	unsigned _statFrames, _statShown, _statDropped; double _statMs, _statIn, _statShade, _statOut; NSDate *_statSince;
 	double _gpuBlitIn, _gpuBlitOut; unsigned _gpuBlitInN, _gpuBlitOutN;   // GPU time of the two Metal copies (guarded by _lock)
 	std::atomic<bool> _pending[5];   // display surfaces whose copy has not finished on the GPU yet
-	// pipelined mode (MACSHADE_PIPELINE): three frames circulate, ReShade works on them while the next ones are captured; the result is shown two frames late
-	BOOL _pipelined;
+	// pipelined mode (MACSHADE_PIPELINE_FILTER): the result is shown two frames late
+	std::atomic<bool> _pipelined, _failed;
 	IOSurfaceRef _ring[3]; id<MTLTexture> _ringTex[3]; id<MTLCommandBuffer> _ringCb[3];
 	int _dynLevel, _dynHigh, _dynLow; double _dynBusy; NSDate *_dynSince; CFAbsoluteTime _dynQuietUntil;   // dynamic resolution controller
 	CMSampleBufferRef _hold[3]; int _srcIdx[3], _srcX[3], _srcY[3]; BOOL _directIn;   // direct input: the captured frame itself is read by Vulkan; it is held until the job of its slot is done
@@ -138,7 +132,9 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 		_queue = dispatch_queue_create("macshade.filter", DISPATCH_QUEUE_SERIAL);
 		_lock = [NSLock new];
 		_device = MTLCreateSystemDefaultDevice();
-		_pipelined = std::getenv("MACSHADE_PIPELINE") != nullptr;
+		_pipelined = macshade::filter_pipeline_enabled(std::getenv("MACSHADE_PIPELINE_FILTER"), std::getenv("MACSHADE_PIPELINE"));
+		_failed = false;
+		for (auto &pending : _pending) pending = false;
 		_bypassEnabled = std::getenv("MACSHADE_FILTER_NO_BYPASS") == nullptr;
 		_directOut = std::getenv("MACSHADE_FILTER_METAL_COPY") == nullptr;   // MACSHADE_FILTER_METAL_COPY=1: the old way, a Metal blit from the ring into the display surface
 		_directIn = _directOut && std::getenv("MACSHADE_FILTER_METAL_IN") == nullptr;   // MACSHADE_FILTER_METAL_IN=1: copy the captured frame through Metal into the ring
@@ -251,8 +247,27 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 	reshade::log::message(reshade::log::level::info, "Screen filter: %s (previous state held for %d ticks)", what, repeats); last = what; repeats = 0;
 }
 
+- (void)failFilter:(const char *)reason
+{
+	if (_failed.exchange(true)) return;
+	reshade::log::message(reshade::log::level::error, "Screen filter stopped: %s", reason);
+	reshade::log::message(reshade::log::level::error, "MACSHADE_PATH=filter-failed");
+	if (macshade::allow_diagnostic_output()) std::fprintf(stderr, "MACSHADE_FILTER_FAILED %s\n", reason);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		// Stop only this helper. The game may have already been running before the filter.
+		self.exitStatus = 4;
+		[self->_tick invalidate]; [self->_redraw invalidate];
+		[self->_window orderOut:nil];
+		[self->_stream stopCaptureWithCompletionHandler:^(NSError *) {}];
+		[NSApp stop:nil];
+		// Wake -run even if the failure arrived while it was waiting for an event.
+		[NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:YES];
+	});
+}
+
 - (void)tick
 {
+	if (_failed) return;
 	if (_game == nil || _game.terminated) { [NSApp terminate:nil]; return; }
 	[self updateHotkeys];
 	NSDictionary *info = [self gameWindowInfo];
@@ -285,8 +300,20 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 
 	// nothing for ReShade to draw (effects off, menu closed): stop capturing and show the game itself; a hotkey brings the filter back
 	if (_bypassEnabled && !_bypass && !_interactive && _stream != nil && (_noBypassUntil == nil || [_noBypassUntil timeIntervalSinceNow] <= 0)) {
-		bool fpsOnly = false;
-		if (macshade_bridge_is_idle(&fpsOnly) && !macshade_bridge_overlay_open()) { if (++_idleTicks >= 3) [self enterBypass]; } else _idleTicks = 0;
+		if (!_idleCheckPending) {
+			// Inspect the runtime only on the rendering queue. A concurrent reset can
+			// invalidate its swapchain during a resize or synchronous fallback.
+			_idleCheckPending = YES;
+			SCStream *stream = _stream;
+			dispatch_async(_queue, ^{
+				const bool idle = !self->_failed && macshade_bridge_is_idle(nullptr);
+				dispatch_async(dispatch_get_main_queue(), ^{
+					self->_idleCheckPending = NO;
+					if (!idle || self->_failed || self->_interactive || self->_stream != stream || macshade_bridge_overlay_open()) self->_idleTicks = 0;
+					else if (++self->_idleTicks >= 3) [self enterBypass];
+				});
+			});
+		}
 	} else _idleTicks = 0;
 	if (_bypass) { [_window orderOut:nil]; [self logState:"bypass: effects are off, the game is shown unfiltered"]; return; }
 	const BOOL gameFront = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == self.pid;
@@ -338,8 +365,7 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 			config.pixelFormat = kCVPixelFormatType_32BGRA;
 			config.showsCursor = NO; config.queueDepth = (self->_pipelined && self->_directIn) ? 6 : 4;   // direct input holds up to three frames
 			// the frame rate limit of the game page limits the captured (and so the filtered) picture; the game itself keeps running at its own rate
-			const double limit = std::getenv("MACSHADE_FPS_LIMIT") ? std::atof(std::getenv("MACSHADE_FPS_LIMIT")) : 0.0;
-			config.minimumFrameInterval = limit >= 1.0 ? CMTimeMakeWithSeconds(1.0 / limit, 600) : CMTimeMake(1, 120);
+			config.minimumFrameInterval = macshade::filter_frame_interval(std::getenv("MACSHADE_FPS_LIMIT"));
 			SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:self];
 			NSError *addError = nil;
 			[stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:self->_queue error:&addError];
@@ -347,7 +373,8 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 				dispatch_async(dispatch_get_main_queue(), ^{
 					if (startError || addError) {
 						reshade::log::message(reshade::log::level::error, "Screen filter: capture failed: %s", (startError ?: addError).localizedDescription.UTF8String);
-						fprintf(stderr, "MACSHADE_CAPTURE_FAILED %s\n", (startError ?: addError).localizedDescription.UTF8String);
+						if (macshade::allow_diagnostic_output()) fprintf(stderr, "MACSHADE_CAPTURE_FAILED %s\n", (startError ?: addError).localizedDescription.UTF8String);
+						[self failFilter:"ScreenCaptureKit could not start capture."];
 					} else {
 						self->_stream = stream; self->_windowID = wid; self->_captureSize = size; [self releaseSources];
 						reshade::log::message(reshade::log::level::info, "Screen filter: capturing window %u of pid %d at %.0fx%.0f.", wid, (int)self.pid, size.width, size.height);
@@ -450,23 +477,34 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 }
 
 /// Everything in flight finished; display surfaces promised to jobs and held capture frames are given back.
-- (void)drainPipeline
+- (BOOL)drainPipeline
 {
-	macshade_bridge_pipeline_drain();
+	if (!macshade_bridge_pipeline_drain()) { [self failFilter:"Could not drain pending GPU work."]; return NO; }
 	for (int i = 0; i < 3; ++i) if (_ringCb[i]) { [_ringCb[i] waitUntilCompleted]; _ringCb[i] = nil; }
 	for (int i = 0; i < 3; ++i) { if (_outFor[i] >= 0) _pending[_outFor[i]] = false; _outFor[i] = -1; if (_hold[i]) { CFRelease(_hold[i]); _hold[i] = nullptr; } _srcIdx[i] = -1; }
+	_frameNumber = 0;   // never submit a stale slot after a stream restart at the same size
+	return YES;
 }
 
 - (void)releaseSources   // a new capture stream brings new surfaces
 {
-	dispatch_async(_queue, ^{ if (!self->_pipelined || !self->_directIn) return; [self drainPipeline]; macshade_bridge_pipeline_clear_sources(); });
+	dispatch_async(_queue, ^{
+		if (!self->_failed && self->_pipelined && self->_directIn && [self drainPipeline])
+			macshade_bridge_pipeline_clear_sources();
+	});
 }
 
 - (BOOL)setupPipelineWidth:(uint32_t)w height:(uint32_t)h
 {
-	[self drainPipeline];
+	if (![self drainPipeline]) return NO;
 	if (_directIn) macshade_bridge_pipeline_clear_sources();
-	for (int spin = 0; spin < 200; ++spin) { BOOL busy = NO; for (int i = 0; i < 5; ++i) busy |= _pending[i].load(); if (!busy) break; usleep(5000); }
+	for (int spin = 0; ; ++spin) {
+		BOOL busy = NO;
+		for (auto &pending : _pending) busy |= pending.load();
+		if (!busy) break;
+		if (spin >= 200) { [self failFilter:"Display surfaces did not become available."]; return NO; }
+		usleep(5000);
+	}
 	NSDictionary *props = @{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @((w * 4 + 63) & ~63), (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA') };
 	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
 	d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget; d.storageMode = MTLStorageModeShared;
@@ -488,9 +526,18 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 	dispatch_sync(dispatch_get_main_queue(), ^{ macshade_set_window_override((__bridge void *)layer, (__bridge void *)window); });
 	void *surfaces[3] = { _ring[0], _ring[1], _ring[2] };
 	if (!macshade_bridge_pipeline_init(w, h, (__bridge void *)_detached, surfaces, nullptr)) return NO;
-	if (_directOut) { void *outs[5]; for (int i = 0; i < 5; ++i) outs[i] = _out[i]; if (!macshade_bridge_pipeline_set_outputs(outs, 5)) { _directOut = NO; reshade::log::message(reshade::log::level::warning, "Screen filter: direct output failed, copying through Metal."); } }
+	if (_directOut) {
+		void *outs[5];
+		for (int i = 0; i < 5; ++i) outs[i] = _out[i];
+		if (!macshade_bridge_pipeline_set_outputs(outs, 5)) {
+			if (macshade_bridge_pipeline_failed()) { [self failFilter:"Waiting for the display surfaces failed."]; return NO; }
+			_directOut = NO;
+			reshade::log::message(reshade::log::level::warning, "Screen filter: direct output failed, copying through Metal.");
+		}
+	}
 	_pipeW = w; _pipeH = h; _frameNumber = 0; _w = w; _h = h;
 	reshade::log::message(reshade::log::level::info, "Screen filter: pipelined processing of %ux%u frames (result shown two frames late).", w, h);
+	reshade::log::message(reshade::log::level::info, "MACSHADE_PATH=filter-pipeline");
 	return YES;
 }
 
@@ -498,9 +545,6 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 - (void)renderPipelined:(IOSurfaceRef)source sample:(CMSampleBufferRef)sample crop:(CGRect)crop frame:(CGSize)frame
 {
 	const uint32_t cx = (uint32_t)crop.origin.x, cy = (uint32_t)crop.origin.y, w = (uint32_t)crop.size.width, h = (uint32_t)crop.size.height;
-	if (w != _pipeW || h != _pipeH) {
-		if (![self setupPipelineWidth:w height:h]) { reshade::log::message(reshade::log::level::error, "Screen filter: pipelined mode failed, using the synchronous path."); _pipelined = NO; return; }
-	}
 	NSDate *t0 = [NSDate date];
 	++_statFrames;
 	const uint64_t n = _frameNumber++;
@@ -510,14 +554,20 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 	if (_directIn) {   // Vulkan reads the captured frame itself: no Metal copy into the ring
 		const int idx = macshade_bridge_pipeline_import_source(source, IOSurfaceGetID(source), (uint32_t)frame.width, (uint32_t)frame.height);
 		if (idx >= 0) { _hold[cur] = (CMSampleBufferRef)CFRetain(sample); _srcIdx[cur] = idx; _srcX[cur] = (int)cx; _srcY[cur] = (int)cy; }
+		else if (macshade_bridge_pipeline_failed()) {
+			_hold[cur] = (CMSampleBufferRef)CFRetain(sample);
+			[self failFilter:"Waiting for a capture surface failed."];
+			return;
+		}
 	}
 	if (_srcIdx[cur] < 0) {
 		MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:(NSUInteger)frame.width height:(NSUInteger)frame.height mipmapped:NO];
 		sd.usage = MTLTextureUsageShaderRead; sd.storageMode = MTLStorageModeShared;
 		id<MTLTexture> src = [_device newTextureWithDescriptor:sd iosurface:source plane:0];
-		if (src == nil) { --_frameNumber; return; }
+		if (src == nil) { [self failFilter:"Cannot read a capture surface."]; return; }
 		id<MTLCommandBuffer> cb = [_commands commandBuffer];
 		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+		if (!blit) { [self failFilter:"Cannot create the capture copy."]; return; }
 		[blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(cx, cy, 0) sourceSize:MTLSizeMake(w, h, 1) toTexture:_ringTex[cur] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
 		[blit endEncoding];
 		[cb addCompletedHandler:^(id<MTLCommandBuffer> done) { [self->_lock lock]; self->_gpuBlitIn += (done.GPUEndTime - done.GPUStartTime) * 1000.0; ++self->_gpuBlitInN; [self->_lock unlock]; }];
@@ -528,6 +578,7 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 		const int prev = (int)((n - 1) % 3);
 		NSDate *t1 = [NSDate date];
 		[_ringCb[prev] waitUntilCompleted];   // a whole frame ago: normally done
+		if (_ringCb[prev] && _ringCb[prev].status != MTLCommandBufferStatusCompleted) { [self failFilter:"Capture copy failed."]; return; }
 		NSDate *t2 = [NSDate date];
 		int outSlot = -1;
 		if (_directOut) {   // a display surface that is neither promised to a job nor still held by the window server
@@ -535,13 +586,16 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 			if (outSlot >= 0) { _next = (outSlot + 1) % 5; _pending[outSlot] = true; }
 			_outFor[prev] = outSlot;
 		}
-		macshade_bridge_pipeline_submit_to(prev, false, outSlot, _srcIdx[prev], _srcX[prev], _srcY[prev]);
+		if (!macshade_bridge_pipeline_submit_to(prev, false, outSlot, _srcIdx[prev], _srcX[prev], _srcY[prev])) {
+			[self failFilter:"Submitting the frame to the GPU failed."];
+			return;
+		}
 		_statIn += [t2 timeIntervalSinceDate:t1] * 1000.0; _statShade += -[t2 timeIntervalSinceNow] * 1000.0;
 	}
 	if (n >= 2) {
 		const int old = (int)((n - 2) % 3);
 		NSDate *t3 = [NSDate date];
-		macshade_bridge_pipeline_wait(old);   // ReShade's work on that frame
+		if (!macshade_bridge_pipeline_wait(old)) { [self failFilter:"Waiting for the filtered frame failed."]; return; }
 		if (_hold[old]) { CFRelease(_hold[old]); _hold[old] = nullptr; }   // its captured frame has been read
 		_statOut += -[t3 timeIntervalSinceNow] * 1000.0;
 		if (_directOut) {   // ReShade's copy already went into the display surface: show it
@@ -558,12 +612,14 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 			_next = (slot + 1) % 5; _pending[slot] = true;
 			id<MTLCommandBuffer> cb2 = [_commands commandBuffer];
 			id<MTLBlitCommandEncoder> blit2 = [cb2 blitCommandEncoder];
+			if (!blit2) { [self failFilter:"Cannot create the display copy."]; return; }
 			[blit2 copyFromTexture:_ringTex[old] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toTexture:_outTex[slot] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
 			[blit2 endEncoding];
-			IOSurfaceRef shown = _out[slot]; NSView *view = _view; std::atomic<bool> *flag = &_pending[slot];
+			id shown = (__bridge id)_out[slot]; NSView *view = _view; std::atomic<bool> *flag = &_pending[slot];
 			[cb2 addCompletedHandler:^(id<MTLCommandBuffer> done) {
+				if (done.status != MTLCommandBufferStatusCompleted) { [self failFilter:"Display copy failed."]; return; }
 				[self->_lock lock]; self->_gpuBlitOut += (done.GPUEndTime - done.GPUStartTime) * 1000.0; ++self->_gpuBlitOutN; [self->_lock unlock];
-				dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; view.layer.contents = (__bridge id)shown; [CATransaction commit]; flag->store(false); });
+				dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; view.layer.contents = shown; [CATransaction commit]; flag->store(false); });
 			}];
 			[cb2 commit];
 			++_statShown;
@@ -583,6 +639,7 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 
 - (void)render:(CMSampleBufferRef)sampleBuffer
 {
+	if (_failed) return;
 	CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(sampleBuffer);
 	IOSurfaceRef source = pixels ? CVPixelBufferGetIOSurface(pixels) : nullptr;
 	if (source == nullptr) return;
@@ -598,7 +655,26 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 		if (cy + h > fh) h = fh - cy;
 	}
 	if (w < 16 || h < 16) return;
-	if (_pipelined) { [self renderPipelined:source sample:sampleBuffer crop:CGRectMake(cx, cy, w, h) frame:CGSizeMake(fw, fh)]; return; }
+	if (_pipelined) {
+		if ((w == _pipeW && h == _pipeH) || [self setupPipelineWidth:w height:h]) {
+			[self renderPipelined:source sample:sampleBuffer crop:CGRectMake(cx, cy, w, h) frame:CGSizeMake(fw, fh)];
+			return;
+		}
+		if (_failed) return;   // a failed drain cannot safely recycle the ring
+		// Setup drained all previous jobs. Clear the bridge's sticky error and retry
+		// this very frame synchronously, even when the game produces no further frames.
+		reshade::log::message(reshade::log::level::warning, "Screen filter: pipelined mode failed, using the synchronous path.");
+		macshade_bridge_reset();
+		_pipelined = false;
+		_w = _h = _pipeW = _pipeH = 0;
+		for (int i = 0; i < 3; ++i) {
+			_ringTex[i] = nil;
+			if (_ring[i]) { CFRelease(_ring[i]); _ring[i] = nullptr; }
+		}
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (!self->_interactive) { [self->_redraw invalidate]; self->_redraw = nil; }
+		});
+	}
 	NSDate *started = [NSDate date];
 	if (w != _w || h != _h) {
 		NSDictionary *props = @{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @((w * 4 + 63) & ~63), (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA') };
@@ -607,12 +683,13 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 		if (_work) { CFRelease(_work); _work = nullptr; }
 		_work = IOSurfaceCreate((__bridge CFDictionaryRef)props);
 		_workTex = _work ? [_device newTextureWithDescriptor:d iosurface:_work plane:0] : nil;
+		if (!_workTex) { [self failFilter:"Cannot create the work surface."]; return; }
 		for (int i = 0; i < 5; ++i) {
 			if (_out[i]) { CFRelease(_out[i]); _out[i] = nullptr; }
 			_out[i] = IOSurfaceCreate((__bridge CFDictionaryRef)props);
 			_outTex[i] = _out[i] ? [_device newTextureWithDescriptor:d iosurface:_out[i] plane:0] : nil;
+			if (!_outTex[i]) { [self failFilter:"Cannot create the display surfaces."]; return; }
 		}
-		if (_workTex == nil || _outTex[4] == nil) { reshade::log::message(reshade::log::level::error, "Screen filter: cannot create the frame surfaces."); return; }
 		_detached = [CAMetalLayer layer]; _detached.device = _device; _detached.pixelFormat = MTLPixelFormatBGRA8Unorm;
 		_detached.drawableSize = CGSizeMake(w, h); _detached.frame = CGRectMake(0, 0, w, h);
 		NSWindow *window = _window; CAMetalLayer *layer = _detached;
@@ -623,14 +700,19 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 	MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:fw height:fh mipmapped:NO];
 	sd.usage = MTLTextureUsageShaderRead; sd.storageMode = MTLStorageModeShared;
 	id<MTLTexture> src = [_device newTextureWithDescriptor:sd iosurface:source plane:0];
-	if (src == nil) return;
+	if (src == nil) { [self failFilter:"Cannot read a capture surface."]; return; }
 	NSDate *tIn = [NSDate date];
 	id<MTLCommandBuffer> cb = [_commands commandBuffer];
 	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+	if (!blit) { [self failFilter:"Cannot create the capture copy."]; return; }
 	[blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(cx, cy, 0) sourceSize:MTLSizeMake(w, h, 1) toTexture:_workTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
 	[blit endEncoding]; [cb commit]; [cb waitUntilCompleted];
+	if (cb.status != MTLCommandBufferStatusCompleted) { [self failFilter:"Capture copy failed."]; return; }
 	NSDate *tShade = [NSDate date];
-	if (!macshade_bridge_process(w, h, (__bridge void *)_detached, _work)) return;   // ReShade works on the private surface
+	if (!macshade_bridge_process(w, h, (__bridge void *)_detached, _work, "filter-sync")) {
+		[self failFilter:"Synchronous ReShade processing failed."];
+		return;
+	}
 	NSDate *tOut = [NSDate date];
 	// a display surface the window server is not using (an unfinished frame must never be visible)
 	++_statFrames;
@@ -641,12 +723,14 @@ static OSStatus hotkey_handler(EventHandlerCallRef, EventRef event, void *)
 		_pending[slot] = true;
 		id<MTLCommandBuffer> cb2 = [_commands commandBuffer];
 		id<MTLBlitCommandEncoder> blit2 = [cb2 blitCommandEncoder];
+		if (!blit2) { [self failFilter:"Cannot create the display copy."]; return; }
 		[blit2 copyFromTexture:_workTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toTexture:_outTex[slot] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
 		[blit2 endEncoding];
 		// the copy runs on the GPU while the next frame is already being processed; the window gets the surface when the copy is done
-		IOSurfaceRef shown = _out[slot]; NSView *view = _view; std::atomic<bool> *flag = &_pending[slot];
-		[cb2 addCompletedHandler:^(id<MTLCommandBuffer>) {
-			dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; view.layer.contents = (__bridge id)shown; [CATransaction commit]; flag->store(false); });
+		id shown = (__bridge id)_out[slot]; NSView *view = _view; std::atomic<bool> *flag = &_pending[slot];
+		[cb2 addCompletedHandler:^(id<MTLCommandBuffer> done) {
+			if (done.status != MTLCommandBufferStatusCompleted) { [self failFilter:"Display copy failed."]; return; }
+			dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; view.layer.contents = shown; [CATransaction commit]; flag->store(false); });
 		}];
 		[cb2 commit];
 		++_statShown;
@@ -676,10 +760,10 @@ extern "C" __attribute__((visibility("default"))) int macshade_filter_main(int a
 			else if (!std::strcmp(argv[i], "--scale")) scale = std::atof(argv[i + 1]);
 			else if (!std::strcmp(argv[i], "--screenshot")) screenshot = argv[i + 1];
 		}
-		if (pid <= 0) { std::fprintf(stderr, "usage: MacShadeFilter --pid <game pid>\n"); return 2; }
+		if (pid <= 0) { if (macshade::allow_diagnostic_output()) std::fprintf(stderr, "usage: MacShadeFilter --pid <game pid>\n"); return 2; }
 		if (!CGPreflightScreenCaptureAccess()) {
 			CGRequestScreenCaptureAccess();
-			std::fprintf(stderr, "MACSHADE_NEEDS_SCREEN_RECORDING\n");
+			if (macshade::allow_diagnostic_output()) std::fprintf(stderr, "MACSHADE_NEEDS_SCREEN_RECORDING\n");
 			return 3;
 		}
 		[NSApplication sharedApplication];
@@ -689,6 +773,6 @@ extern "C" __attribute__((visibility("default"))) int macshade_filter_main(int a
 		s_controller.captureScale = scale; s_controller.dynamicResolution = dynamic && scale >= 0.99; s_controller.pid = pid; s_controller.overlayKey = parse_hotkey(overlay); s_controller.effectsKey = parse_hotkey(effects); s_controller.screenshotKey = parse_hotkey(screenshot);
 		[s_controller start];
 		[NSApp run];
+		return s_controller.exitStatus;
 	}
-	return 0;
 }

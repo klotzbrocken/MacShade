@@ -35,114 +35,391 @@ struct WelcomeView: View {
     }
 }
 
-struct UninstallButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: 13, weight: .bold)).foregroundStyle(.white).padding(.horizontal, 16).padding(.vertical, 9)
-            .background(Color(hex: 0xC93C3C).opacity(configuration.isPressed ? 0.75 : 1), in: RoundedRectangle(cornerRadius: 10))
-    }
-}
-
 struct GameDetail: View {
     @Binding var game: Game
     var onRemove: () -> Void
     @EnvironmentObject var launcher: Launcher
-    @State private var open: Set<String> = ["Start"]   // the open sections of the inspector
     @State private var info: GameInfo?
+    @State private var open = Set<String>()
+    @State private var inspectorVisible = true
     @State private var showReShadeLog = true
-    @State private var presetMessage: String?
-    @State private var presets: [String] = []
+    @State private var reviewingReport = false
+    @State private var looks: [Look] = []
+    @State private var catalog: TechniqueCatalog?
     @State private var activePreset = ""
-    @State private var confirmReset = false
-    @State private var expandedLook: String?
+    @State private var initialLook: String?
+    @State private var history: [Presets.Edit] = []
+    @State private var error: String?
+    @State private var search = ""
+    @State private var action: LookAction?
+    @State private var typedName = ""
+    @State private var renaming = false
+    @State private var naming = false
     @State private var copyUsage: Int64 = 0
     @State private var captureAllowed = CGPreflightScreenCaptureAccess()
-    @State private var uninstallStep = 0
-    @State private var uninstallError: String?
+    @State private var uninstalling = false
+    @State private var effectiveKeys: (overlay: String, effects: String)?
+    @State private var showPackages = false
 
+    enum LookAction: String, Identifiable {
+        case restore, delete
+        var id: String { rawValue }
+    }
     private var phase: Phase { launcher.phase(of: game.id) }
-    private var busy: Bool { if case .preparing = phase { return true }; return phase == .running }
+    private var busy: Bool { launcher.isBusy(game.id) }
     private var instance: URL { Paths.instance(for: game) }
     private var hasLog: Bool { !(launcher.log[game.id] ?? "").isEmpty || !(launcher.reshadeLog[game.id] ?? "").isEmpty }
     private var failed: Bool { if case .failed = phase { return true }; return false }
+    private var selected: Look? { looks.first { $0.name == activePreset } }
+    private var status: RenderStatus { launcher.renderStatus[game.id] ?? RenderStatus() }
+    private var directUnavailable: Bool {
+        guard let info else { return false }
+        return info.api == .staticVulkan || (info.archs != "?" && !info.archs.contains("arm64"))
+    }
+    private var canStart: Bool {
+        !busy && (game.captureMode || (info != nil && !directUnavailable)) && !looks.isEmpty
+    }
 
     var body: some View {
         VStack(spacing: 0) {
+            header
+            Divider()
             HStack(spacing: 0) {
-                VStack(spacing: 0) {   // the looks
-                    statusRow
-                    ScrollView { lookTab.padding(.horizontal, 28).padding(.vertical, 18).frame(maxWidth: .infinity, alignment: .leading) }
+                VStack(alignment: .leading, spacing: 0) {
+                    lookControls.padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 10)
+                    ScrollViewReader { reader in
+                        ScrollView { lookList.padding(.horizontal, 20).padding(.top, 2).padding(.bottom, 16) }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .onChange(of: activePreset) { name in
+                                if !name.isEmpty { reader.scrollTo(name) }
+                            }
+                    }
                 }
-                Rectangle().fill(Theme.line).frame(width: 1)
-                inspector.frame(width: 340)
+                if inspectorVisible {
+                    Divider()
+                    inspector.frame(width: 336)
+                }
             }
-            Rectangle().fill(Theme.line).frame(height: 1)
-            actionBar
+            Divider()
+            footer
         }
-        .onAppear { captureAllowed = CGPreflightScreenCaptureAccess() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in captureAllowed = CGPreflightScreenCaptureAccess() }
-        .task {
-            Launcher.prepareInstance(game); refreshPresets()
-            info = await Task.detached { [p = game.sourcePath] in inspectGame(p) }.value
-            copyUsage = await Task.detached { [u = Paths.copy(for: game)] in Paths.diskUsage(u) }.value
+        .task(id: game.sourcePath) {
+            let path = game.sourcePath
+            launcher.loadReport(for: game.id)
+            captureAllowed = CGPreflightScreenCaptureAccess()
+            refresh(prepare: !busy)
+            async let inspected = Task.detached(priority: .userInitiated) { inspectGame(path) }.value
+            async let usage = Task.detached(priority: .utility) { [u = Paths.copy(for: game)] in Paths.diskUsage(u) }.value
+            await loadCatalog()
+            let result = await inspected
+            guard !Task.isCancelled else { return }
+            info = result
+            launcher.inspections[game.id] = result
+            if !busy, !FileManager.default.fileExists(atPath: instance.appendingPathComponent(".depthdefs").path) { refresh(prepare: true) }
+            copyUsage = await usage
         }
-        .onChange(of: phase) { _ in refreshPresets(); Task { copyUsage = await Task.detached { [u = Paths.copy(for: game)] in Paths.diskUsage(u) }.value } }
-        .onChange(of: failed) { if $0 { open.insert("Advanced") } }   // the log is there
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            captureAllowed = CGPreflightScreenCaptureAccess()
+            if !busy { refresh(); Task { await loadCatalog() } }
+        }
+        .onChange(of: phase) { phase in
+            if phase == .running { history = []; error = nil }
+            if !busy || failed { refresh() }
+            if failed { inspectorVisible = true }
+            if phase == .running || phase == .idle {
+                Task { copyUsage = await Task.detached { [u = Paths.copy(for: game)] in Paths.diskUsage(u) }.value }
+            }
+        }
+        .onChange(of: status) { state in
+            if !state.failedShortcuts.isEmpty { inspectorVisible = true; open.insert("Hotkeys in the game") }
+            if state.shaderError { inspectorVisible = true; if game.diagnosticLogging { open.insert("Advanced") } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .effectsChanged)) { _ in
+            Task { await loadCatalog() }
+        }
+        .onChange(of: game.overlayKey) { _ in effectiveKeys = nil }
+        .onChange(of: game.effectsKey) { _ in effectiveKeys = nil }
+        .onChange(of: game.screenshotKey) { _ in effectiveKeys = nil }
+        .sheet(isPresented: $uninstalling) { UninstallSheet(game: game, onRemove: onRemove) }
+        .sheet(isPresented: $reviewingReport) {
+            if let entry = launcher.reports[game.id] {
+                DiagnosticPreview(entry: entry)
+            }
+        }
+        .sheet(isPresented: $showPackages, onDismiss: { Task { await loadCatalog() } }) { PackagesView() }
+        .alert(renaming ? L("Rename") : L("Save as new look"), isPresented: $naming) {
+            TextField("Look name", text: $typedName)
+            Button("Cancel", role: .cancel) {}
+            Button(renaming ? L("Rename") : L("Save as new look")) {
+                perform {
+                    if renaming { try Presets.rename(activePreset, to: typedName, for: game) }
+                    else {
+                        let data = try Data(contentsOf: Presets.url(activePreset, for: game))
+                        try Presets.create(data, named: Presets.fileName(from: typedName), for: game)
+                    }
+                }
+            }
+        }
+        .alert(item: $action) { choice in
+            let reset = choice == .restore
+            return Alert(title: Text(reset ? L("Restore default preset") : L("Delete selected preset")),
+                         message: Text(reset ? L("Only Look.ini will be reset. A backup is saved first.") : activePreset),
+                         primaryButton: .destructive(Text(reset ? L("Reset") : L("Move to Trash"))) {
+                perform {
+                    if reset { try Presets.restoreDefault(for: game) }
+                    else { try Presets.delete(activePreset, for: game) }
+                }
+            }, secondaryButton: .cancel())
+        }
     }
 
-    // MARK: hero
-
-    /// API, copy, mode and status below the banner line.
-    private var statusRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Flow(spacing: 8) {
-                if let info {
-                    Pill(text: info.api.shortLabel, color: info.api == .vulkan ? Theme.good : (info.api == .bridge ? Theme.accent : Theme.warn))
-                    if !info.archs.contains("arm64") && !game.captureMode { Pill(text: L("Architecture: %@", info.archs), color: Theme.warn) }
-                }
-                if let seen = launcher.observedPath[game.id], seen != info?.api.shortLabel { Pill(text: L("Last start: %@", seen), color: seen == L("ReShade loaded, but no graphics path was hooked") ? Theme.warn : Theme.accent) }
-                if game.captureMode { Pill(text: L("Screen filter"), color: Theme.warn) }
-                if copyUsage > 0 && !game.captureMode { Pill(text: L("Game copy ready · %@", ByteCountFormatter.string(fromByteCount: copyUsage, countStyle: .file)), color: Theme.good) }
-                if !failed { statusView }   // a failure is shown in the bottom bar
-            }
-            if !game.captureMode, let why = PortAdvice.incompatible(game.name) {
-                Text(why).font(.caption).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
-                Button("Use the screen filter mode") { setCapture(true) }.buttonStyle(SoftButton(tint: Theme.accent))
-            }
-            if let info, !info.archs.contains("arm64"), !game.captureMode { Text("The game has no arm64 version; ReShade is arm64 and cannot be loaded.").font(.caption).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true) }
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 28).padding(.top, 14)
+    private var predictedPath: String {
+        guard let info else { return L("Preparing …") }
+        if info.api == .bridge && info.linksGL != info.linksMetal { return info.linksGL ? "OpenGL" : "Metal" }
+        return info.api == .unknown ? L("Compatibility unknown") : info.api.shortLabel
     }
 
-    /// Fixed bar at the bottom: status on the left, the two start buttons on the right.
-    private var actionBar: some View {
-        HStack(spacing: 10) {
-            statusView
-            if let seen = launcher.observedPath[game.id], seen != info?.api.shortLabel {
-                Pill(text: L("Last start: %@", seen), color: seen == L("ReShade loaded, but no graphics path was hooked") ? Theme.warn : Theme.accent)
+    private var header: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(selected?.title ?? (looks.isEmpty ? L("Choose your look") : L("External preset"))).font(.system(size: 18, weight: .bold)).lineLimit(1)
+                HStack(spacing: 6) {
+                    Image(systemName: game.captureMode ? "macwindow" : "gamecontroller")
+                    Text(game.captureMode ? L("Screen filter") : predictedPath)
+                        .lineLimit(1)
+                }.font(.caption).foregroundStyle(Theme.muted)
             }
             Spacer(minLength: 0)
-            if phase == .running {
-                Button { launcher.stop(game) } label: { Label("Quit game", systemImage: "stop.fill").lineLimit(1).fixedSize() }.buttonStyle(BigButton(stop: true, small: true))
-            } else {
-                Button { launcher.startPlain(game) } label: { Text("Normal start").lineLimit(1).fixedSize() }
-                    .buttonStyle(QuietButton()).disabled(busy).help(L("Starts the game without ReShade, as if you had opened it yourself."))
-                Button { launcher.start(game) } label: { Label("Start ReShade", systemImage: "play.fill").lineLimit(1).fixedSize() }
-                    .buttonStyle(BigButton(small: true)).disabled(busy || (info?.api == .staticVulkan && !game.captureMode)).keyboardShortcut(.return, modifiers: .command)
+            VStack(alignment: .trailing, spacing: 5) {
+                shortcut("Open overlay", game.captureMode ? game.overlayKey.label : effectiveKeys?.overlay ?? game.overlayKey.label)
+                shortcut("Effects on/off", game.captureMode ? game.effectsKey.label : effectiveKeys?.effects ?? game.effectsKey.label)
             }
-        }.padding(.horizontal, 28).padding(.vertical, 12).background(Theme.rail)
+            Button { inspectorVisible.toggle() } label: {
+                Image(systemName: "sidebar.right").foregroundStyle(inspectorVisible ? Theme.accent : Theme.text)
+                    .frame(width: 26, height: 28).contentShape(Rectangle())
+            }.buttonStyle(.plain).help(L("Start & performance")).accessibilityLabel(Text("Start & performance"))
+            .accessibilityValue(Text(inspectorVisible ? L("Hide details") : L("Details")))
+        }.padding(.horizontal, 22).padding(.vertical, 12).background(Theme.rail)
     }
 
-    /// Everything but the looks, in folding sections beside the look list.
+    private func shortcut(_ title: String, _ key: String) -> some View {
+        HStack(spacing: 7) {
+            Text(LocalizedStringKey(title)).foregroundStyle(Theme.muted)
+            Text(key).fontWeight(.semibold).padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Theme.raised, in: RoundedRectangle(cornerRadius: 4))
+        }.font(.caption)
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let error {
+                HStack(alignment: .top) {
+                    Label(error, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(Theme.bad).textSelection(.enabled)
+                    Spacer()
+                    if error.hasPrefix(L("Missing effects: %@", "")) {
+                        Button("Effect packages") { showPackages = true }.buttonStyle(.link)
+                    } else {
+                        Button("Reload") { self.error = nil; refresh(prepare: !busy) }.buttonStyle(.link)
+                    }
+                    Button { self.error = nil; refresh() } label: { Image(systemName: "xmark.circle") }
+                        .buttonStyle(.plain).accessibilityLabel(Text("Close"))
+                }
+            }
+            if failed {
+                HStack {
+                    statusView
+                    Spacer()
+                    if game.diagnosticLogging && launcher.reports[game.id] != nil {
+                        reviewButton
+                    } else if !game.diagnosticLogging {
+                        Toggle("Diagnostic logging", isOn: $game.diagnosticLogging)
+                            .toggleStyle(.switch).controlSize(.small).disabled(busy)
+                    }
+                }
+            }
+            HStack(spacing: 10) {
+                if !failed { statusView }
+                Spacer(minLength: 2)
+                if phase == .running {
+                    Button { launcher.stop(game) } label: { Label("Quit game", systemImage: "stop.fill") }.buttonStyle(BigButton(stop: true, small: true))
+                } else {
+                    Button("Start without effects") { launcher.startPlain(game) }.buttonStyle(QuietButton()).disabled(busy)
+                    Button { launcher.start(game) } label: {
+                        Label(game.captureMode ? L("Start with screen filter") : L("Start with ReShade"), systemImage: "play.fill")
+                    }.buttonStyle(BigButton(small: true)).disabled(!canStart).keyboardShortcut(.return, modifiers: .command)
+                }
+            }
+        }.padding(.horizontal, 20).padding(.vertical, 12).background(Theme.rail)
+    }
+
+    @ViewBuilder private var statusView: some View {
+        switch phase {
+        case .idle:
+            if !game.captureMode && directUnavailable { Text("Not supported").foregroundStyle(Theme.warn) }
+            else if game.captureMode && !captureAllowed { Text("Screen Recording: not allowed yet").foregroundStyle(Theme.warn) }
+            else if info == nil { ProgressView().controlSize(.small) }
+            else if let path = status.path { Text(L("Last start: %@", path.label)).font(.caption).foregroundStyle(Theme.muted) }
+            else { Label("Ready", systemImage: "checkmark.circle").foregroundStyle(Theme.good) }
+        case .preparing(let m): HStack(spacing: 6) { ProgressView().controlSize(.small); Text(m).font(.caption) }
+        case .running:
+            if status.shaderError { Label(game.diagnosticLogging ? L("Check the shader log") : L("Shader error"), systemImage: "exclamationmark.triangle").foregroundStyle(Theme.warn) }
+            else if !status.failedShortcuts.isEmpty { Label("Hotkeys in the game", systemImage: "exclamationmark.triangle").foregroundStyle(Theme.warn) }
+            else if let path = status.path, !game.captureMode || path == .filter || path == .filterPipeline || path == .filterFailed {
+                let active = status.effects == .active && path != .filterFailed
+                let effect = active ? L("Effects active") : status.effects == .off ? L("Effects off") : L("Preparing …")
+                let mode = path == .vulkan ? "" : " · " + (path.pipelined ? L("Buffered") : L("Synchronous"))
+                Label(path == .filterFailed ? path.label : effect + " · " + path.label + mode,
+                      systemImage: active ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(active ? Theme.good : Theme.warn)
+            } else if status.metalPresented {
+                Label("Metal detected · waiting for processing", systemImage: "clock").foregroundStyle(Theme.warn)
+            } else { Label("Game running · waiting for the first frame", systemImage: "clock").foregroundStyle(Theme.warn) }
+        case .failed(let m): Text(m).font(.caption).foregroundStyle(Theme.bad).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var lookControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Choose your look").font(.system(size: 17, weight: .bold))
+                Spacer()
+                Menu {
+                    Button("Import preset …") { importPreset() }.disabled(catalog == nil)
+                    Button("Show folder") { NSWorkspace.shared.open(instance) }
+                    Button("Restore default preset") { action = .restore }
+                    Divider()
+                    Button("Delete selected preset", role: .destructive) { action = .delete }.disabled(selected?.template != false)
+                } label: { Label("More …", systemImage: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(busy)
+            }
+            if looks.count > 6 || !search.isEmpty {
+                TextField("Search looks", text: $search).textFieldStyle(.roundedBorder)
+            }
+        }
+    }
+
+    private var lookList: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if directUnavailable && !game.captureMode {
+                Text(info?.api == .staticVulkan ? GraphicsAPI.staticVulkan.label : L("The game has no arm64 version; ReShade is arm64 and cannot be loaded."))
+                    .font(.callout).foregroundStyle(Theme.warn)
+                Button("Use the screen filter mode") { setCapture(true) }.buttonStyle(SoftButton()).disabled(busy)
+            } else if let why = PortAdvice.incompatible(game.name), !game.captureMode {
+                Text(why).foregroundStyle(Theme.warn).font(.callout)
+                Button("Use the screen filter mode") { setCapture(true) }.buttonStyle(SoftButton()).disabled(busy)
+            }
+            let filtered = looks.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) || $0.name.localizedCaseInsensitiveContains(search) }
+            if filtered.isEmpty && !search.isEmpty { Text("No matching looks").foregroundStyle(Theme.muted) }
+            ForEach(filtered) { look in
+                LookRow(look: look, selected: look.name == activePreset, catalog: catalog, game: game) {
+                    guard look.name != activePreset else { inspectorVisible = true; return }
+                    perform { try Presets.activate(look.name, for: game) }
+                }.disabled(busy).id(look.name)
+            }
+            if let b = PortAdvice.better(for: game.name) {
+                Link(L("Better experience: %@", b.name), destination: b.url).foregroundStyle(Theme.accent).help(b.why)
+            }
+            Text("Pass counts are estimates, not FPS.").font(.caption).foregroundStyle(Theme.muted)
+        }
+    }
+
+    private func loadCatalog() async {
+        let value = await CatalogCache.shared.current()
+        if !Task.isCancelled { catalog = value }
+    }
+
+    private func refresh(prepare: Bool = false) {
+        do {
+            if prepare { try Launcher.prepareInstance(game, info: info) }
+            let config = try INI(reading: instance.appendingPathComponent("ReShade.ini"), create: true)
+            let fallback = config.ids("TechniqueSorting", section: "GENERAL")
+            let templates = Presets.bundledNames(for: game).union([Presets.defaultName])
+            var files = [Look]()
+            for name in Presets.list(for: game) {
+                do {
+                    let preset = try INI(reading: Presets.url(name, for: game))
+                    files.append(Look(name: name, preset: preset, ids: preset.orderedTechniques(fallback: fallback), template: templates.contains(name)))
+                } catch { self.error = error.localizedDescription }
+            }
+            activePreset = Presets.active(for: game) ?? ""
+            // Start with the saved choice in view. Don't move the clicked row under the pointer.
+            if initialLook == nil && !activePreset.isEmpty { initialLook = activePreset }
+            looks = files.sorted {
+                ($0.name == initialLook ? -1 : $0.entry, $0.name) < ($1.name == initialLook ? -1 : $1.entry, $1.name)
+            }
+            let wanted = "\(game.overlayKey.iniValue);\(game.screenshotKey.iniValue);\(game.effectsKey.iniValue)"
+            if (try? String(contentsOf: instance.appendingPathComponent(".keys"), encoding: .utf8)) == wanted {
+                func label(_ name: String, _ fallback: KeyBinding) -> String {
+                    let values = (config.get("INPUT", name) ?? "").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                    guard values.count == 4 else { return fallback.label }
+                    return KeyBinding(vk: values[0], ctrl: values[1] != 0, shift: values[2] != 0, alt: values[3] != 0).label
+                }
+                effectiveKeys = (label("KeyOverlay", game.overlayKey), label("KeyEffects", game.effectsKey))
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func perform(_ body: () throws -> Void) {
+        guard !busy else { return }
+        do { try body(); history = []; error = nil; search = "" }
+        catch { self.error = error.localizedDescription }
+        refresh()
+    }
+
+    private func importPreset() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.init(filenameExtension: "ini")!, .plainText]
+        panel.message = L("Choose a ReShade preset (.ini)")
+        guard panel.runModal() == .OK, let url = panel.url, let catalog else { return }
+        perform { _ = try Presets.importPreset(url, for: game, catalog: catalog) }
+    }
+
+    private func edit(_ look: Look, update: (inout INI) -> Void) {
+        guard !busy, activePreset == look.name else { return }
+        do {
+            let change = try Presets.edit(look.name, for: game, expected: look.preset, update: update)
+            history.append(change)
+            if history.count > 25 { history.removeFirst() }
+            search = ""
+            error = nil
+        } catch { self.error = error.localizedDescription }
+        refresh()
+    }
+
+    private func undo() {
+        guard !busy, let change = history.last, change.target == activePreset else { return }
+        do { try change.undo(for: game); history.removeLast(); error = nil }
+        catch { self.error = error.localizedDescription }
+        refresh()
+    }
+
     private var inspector: some View {
         ScrollView {
-            VStack(spacing: 10) {
-                section("Start") { startTab }
-                section("Performance") { performanceSection }
-                section("Hotkeys in the game") { keysSection }
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Start & performance").font(.system(size: 17, weight: .bold))
+                performanceSection.disabled(busy)
+                diagnostics
+                Divider()
+                if let look = selected {
+                    HStack {
+                        Text("Effect settings").font(.system(size: 15, weight: .bold))
+                        Spacer()
+                        if history.last?.target == activePreset {
+                            Button("Undo", action: undo).buttonStyle(.link).keyboardShortcut("z").disabled(busy)
+                        }
+                    }
+                    LookEditor(look: look, catalog: catalog, filter: game.captureMode, edit: { edit(look, update: $0) }, nameLook: { rename in
+                        typedName = rename ? String(activePreset.dropLast(4)) : L("%@ copy", String(activePreset.dropLast(4)))
+                        renaming = rename
+                        naming = true
+                    }).id(look.name).disabled(busy)
+                }
+                section("Start") { startTab.disabled(busy) }
+                section("Hotkeys in the game") { keysSection.disabled(busy) }
                 section("Advanced") { advancedTab }
             }.padding(16)
-        }.background(Theme.rail.opacity(0.5))
+        }.background(Theme.rail)
     }
-
     private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
         let isOpen = open.contains(title)
         return VStack(alignment: .leading, spacing: 12) {
@@ -162,171 +439,107 @@ struct GameDetail: View {
     /// Turns the screen filter mode on or off; switching it on asks for the Screen Recording permission right away, not at the first start.
     private func setCapture(_ on: Bool) {
         game.captureMode = on
+        inspectorVisible = true
         if on && !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
         captureAllowed = CGPreflightScreenCaptureAccess()
     }
 
-    @ViewBuilder private var statusView: some View {
-        switch phase {
-        case .idle: EmptyView()
-        case .preparing(let m): HStack(spacing: 6) { ProgressView().controlSize(.small); Text(m).font(.caption) }
-        case .running: Pill(text: L("Running"), color: Theme.good)
-        case .failed(let m): Text(m).font(.caption).foregroundStyle(Theme.bad).lineLimit(3).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    // MARK: look
-
-    private var lookTab: some View {
-        let builtIn = Presets.bundledNames(for: game)
-        return VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Choose your look").font(.system(size: 18, weight: .heavy)).lineLimit(1).fixedSize()
-                    Text("Only one look is active per game. It is loaded at the next start; in the game you can change it live.").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                    Label(L("In the game: %@ opens ReShade", game.overlayKey.label), systemImage: "keyboard").font(.system(size: 12)).foregroundStyle(Theme.muted)
-                }
-                Spacer(minLength: 12)
-                Menu {
-                    Button("Import preset …") { importPreset() }
-                    Button("Show folder") { Launcher.prepareInstance(game); NSWorkspace.shared.open(instance) }
-                    Button("Restore default preset") { Presets.restoreDefault(for: game); presetMessage = L("Default preset restored and selected."); refreshPresets() }
-                    Divider()
-                    Button("Delete selected preset") { Presets.delete(activePreset, for: game); presetMessage = L("Preset deleted."); refreshPresets() }
-                        .disabled(activePreset.isEmpty || activePreset == Presets.defaultName)
-                    Button("Reset all presets …") { confirmReset = true }
-                } label: { Label("More …", systemImage: "ellipsis.circle").font(.system(size: 13, weight: .semibold)) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(phase == .running)
+    private var performanceSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Start mode", selection: Binding(get: { game.captureMode }, set: setCapture)) {
+                Text("In game").tag(false)
+                Text("Screen filter").tag(true)
+            }.pickerStyle(.segmented).labelsHidden()
+            let modes = LaunchOptions.suggestions(for: game).filter { $0.display != nil }
+            if !modes.isEmpty {
+                Picker("Display mode", selection: Binding(get: {
+                    LaunchOptions.displayMode(modes, arguments: game.arguments)
+                }, set: { mode in
+                    if let choice = modes.first(where: { $0.display == mode }) {
+                        game.arguments = LaunchOptions.adding(choice, to: game.arguments)
+                    } else {
+                        game.arguments = LaunchOptions.resetDisplay(game.arguments)
+                    }
+                })) {
+                    Text("Default").tag(LaunchSuggestion.DisplayMode.automatic)
+                    ForEach(modes) { choice in
+                        Text(LocalizedStringKey(choice.title)).tag(choice.display ?? .automatic)
+                    }
+                }.pickerStyle(.menu)
             }
-            VStack(spacing: 0) {
-                ForEach(Array(presets.enumerated()), id: \.element) { index, name in
-                    if index > 0 { Rectangle().fill(Theme.line).frame(height: 1) }
-                    LookCard(game: game, name: name, isActive: name == activePreset,
-                             kind: name == Presets.defaultName ? L("Default") : (builtIn.contains(name) ? L("Included") : L("Own")),
-                             locked: phase == .running, expanded: $expandedLook, onSelect: { select(name) },
-                             onChange: { presetMessage = $0; refreshPresets() })
+            if game.captureMode {
+                Text("Captures the game window. No game copy or depth effects.").font(.caption).foregroundStyle(Theme.muted)
+                if !captureAllowed {
+                    Text("Screen Recording: not allowed yet").foregroundStyle(Theme.warn)
+                    Button("Open System Settings") {
+                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+                    }.buttonStyle(.link)
+                }
+                Picker("Resolution", selection: $game.captureSize) {
+                    Text("Original").tag(Game.CaptureSize.original)
+                    Text("Dynamic · 100 / 90 / 75 %").tag(Game.CaptureSize.dynamic)
+                    Text("Half size · 25 % of pixels").tag(Game.CaptureSize.half)
+                }
+                if game.captureSize != .original { Text("Reduced resolution softens the image.").font(.caption).foregroundStyle(Theme.warn) }
+                Toggle("Buffer frames", isOn: $game.pipelineFilter)
+            } else if info?.api != .vulkan && !directUnavailable {
+                if info?.linksGL == true || info?.linksMetal != true {
+                    Toggle("Buffer OpenGL frames", isOn: $game.pipeline)
+                }
+                if (info?.linksMetal == true || info?.linksGL != true) && status.path != .metal4 {
+                    Toggle("Buffer Metal frames", isOn: $game.pipelineMetal)
                 }
             }
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
-            if let presetMessage { Text(presetMessage).font(.caption).foregroundStyle(Theme.good) }
-            if let b = PortAdvice.better(for: game.name) {
-                HStack(alignment: .center, spacing: 12) {
-                    Image(systemName: "sparkles").foregroundStyle(Theme.accent)
-                    (Text(L("Better experience: %@", b.name)).fontWeight(.bold) + Text("  ·  " + b.why).foregroundColor(Theme.muted)).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Link("Open page", destination: b.url).buttonStyle(.plain).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.accent)
-                }
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .background(Theme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            if game.captureMode || (info?.api != .vulkan && !directUnavailable) {
+                Text("Buffering adds about two frames of input delay.").font(.caption).foregroundStyle(Theme.muted)
             }
-        }
-        .confirmationDialog(L("Reset all presets of “%@”?", game.name), isPresented: $confirmReset, titleVisibility: .visible) {
-            Button("Reset", role: .destructive) { Presets.resetAll(for: game); presetMessage = L("All presets were reset to the default."); refreshPresets() }
-        } message: { Text("This deletes every preset of this game, including imported ones, and restores the default preset.") }
+            let steps = Array(Set([0, 30, 60, 120, 144, game.fpsLimit])).sorted()
+            Picker(game.captureMode ? L("Filter frame rate") : L("Frame rate limit"), selection: $game.fpsLimit) {
+                ForEach(steps, id: \.self) { Text($0 == 0 ? L("No limit") : "\($0) FPS").tag($0) }
+            }
+            if !directUnavailable && game.suggestUnrealLimit(executable: info?.executable, gpu: SharpProfile.deviceName) {
+                Button("Try 120 FPS for steadier frame times in Unreal with Metal") {
+                    game.fpsLimit = 120
+                }.buttonStyle(.link).font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+        }.tint(Theme.accent)
     }
-
-    private func select(_ name: String) { activePreset = name; if name != Presets.active(for: game) { Presets.activate(name, for: game) } }
-
-    private func refreshPresets() {
-        presets = Presets.list(for: game).sorted { $0 == Presets.defaultName ? $1 != Presets.defaultName : ($1 != Presets.defaultName && $0 < $1) }
-        activePreset = Presets.active(for: game).flatMap { presets.contains($0) ? $0 : nil } ?? ""
-    }
-
-    private func importPreset() {
-        let panel = NSOpenPanel(); panel.allowedContentTypes = [.init(filenameExtension: "ini")!, .plainText]; panel.message = L("Choose a ReShade preset (.ini)")
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try PackageManager.importPreset(url, for: game); presetMessage = L("Preset “%@” imported and selected.", url.lastPathComponent); refreshPresets() }
-        catch { presetMessage = L("Import failed: %@", "\(error)") }
-    }
-
-    // MARK: start
 
     private var startTab: some View {
         VStack(alignment: .leading, spacing: 12) {
             LaunchOptionsBox(game: $game)
-            Card {
-                Toggle(isOn: $game.autoStart) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Start this game automatically when the app opens").font(.system(size: 15, weight: .bold))
-                    }
-                }.toggleStyle(.switch).tint(Theme.accent)
-            }
-            Card {
-                Toggle(isOn: $game.pipelineMetal) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Smooth frame rate for Metal games (about 2 frames more input delay, gives effects a depth buffer)").font(.system(size: 15, weight: .bold))
-                        Text("Off by default: Metal games pace their own frames, and the extra delay is noticeable in racing and action games. Takes effect at the next start.").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                    }
-                }.toggleStyle(.switch).tint(Theme.accent)
-            }
+            Toggle("Start this game automatically when the app opens", isOn: $game.autoStart).tint(Theme.accent)
         }
     }
 
-    // MARK: keys
+    private func suggest(_ key: KeyBinding) {
+        guard key != game.screenshotKey && key != game.effectsKey else {
+            error = L("Another action already uses this shortcut.")
+            return
+        }
+        game.overlayKey = key
+    }
 
     private var keysSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Click a key, then press the combination you want.").font(.system(size: 12.5)).foregroundStyle(Theme.muted)
             Card {
-                KeyRecorder(title: "Open overlay", binding: $game.overlayKey)
+                KeyRecorder(title: "Open overlay", binding: $game.overlayKey, conflicts: [game.screenshotKey, game.effectsKey], registrationFailed: status.failedShortcuts.contains(1))
                 Divider().overlay(Theme.line)
-                KeyRecorder(title: "Screenshot", binding: $game.screenshotKey)
+                KeyRecorder(title: "Screenshot", binding: $game.screenshotKey, conflicts: [game.overlayKey, game.effectsKey], registrationFailed: status.failedShortcuts.contains(3))
                 Divider().overlay(Theme.line)
-                KeyRecorder(title: "Effects on/off", binding: $game.effectsKey)
+                KeyRecorder(title: "Effects on/off", binding: $game.effectsKey, conflicts: [game.overlayKey, game.screenshotKey], registrationFailed: status.failedShortcuts.contains(2))
             }
             Text("Suggestions for the overlay key").font(.system(size: 13)).foregroundStyle(Theme.muted)
             Flow {
-                Button("Home (Fn + ←)") { game.overlayKey = .home }.buttonStyle(SoftButton())
-                Button("F10") { game.overlayKey = KeyBinding(vk: 0x79) }.buttonStyle(SoftButton())
-                Button("Ctrl + Shift + O") { game.overlayKey = KeyBinding(vk: 0x4F, ctrl: true, shift: true) }.buttonStyle(SoftButton())
+                Button("Home (Fn + ←)") { suggest(.home) }.buttonStyle(SoftButton())
+                Button("F10") { suggest(KeyBinding(vk: 0x79)) }.buttonStyle(SoftButton())
+                Button("Ctrl + Shift + O") { suggest(KeyBinding(vk: 0x4F, ctrl: true, shift: true)) }.buttonStyle(SoftButton())
             }
             Text("Applied at the next start. Changes made later inside ReShade (Settings) are kept as long as you change nothing here.").font(.caption).foregroundStyle(Theme.muted)
             Button("Screenshots") { NSWorkspace.shared.open(instance.appendingPathComponent("Screenshots")) }.buttonStyle(SoftButton())
         }
     }
-
-    // MARK: performance
-
-    private var performanceSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Card {
-                Text("Frame rate limit").font(.system(size: 15, weight: .bold))
-                Text("Holds the game to this frame rate (also saves power and heat). Takes effect at the next start.").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                if game.captureMode { Text("In screen filter mode this limits the filtered picture only; the game itself keeps running at its own rate.").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.accent) }
-                let steps = Array(Set([0, 30, 60, 120, 144, game.fpsLimit])).sorted()
-                Picker("", selection: $game.fpsLimit) { ForEach(steps, id: \.self) { Text($0 == 0 ? L("No limit") : "\($0) FPS").tag($0) } }
-                    .labelsHidden().pickerStyle(.menu).fixedSize()
-            }
-            Card {
-                Toggle(isOn: $game.captureHalfResolution) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Capture at half resolution (screen filter mode)").font(.system(size: 15, weight: .bold))
-                        Text("Only used in the screen filter mode: the game window is captured at half the pixel size and enlarged again. ReShade has fewer pixels to process, so the frame rate is higher, but the picture is softer. Takes effect at the next start.").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                    }
-                }.toggleStyle(.switch).tint(Theme.accent)
-            }
-            Card {
-                Toggle(isOn: $game.captureDynamic) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Dynamic resolution (screen filter mode)").font(.system(size: 15, weight: .bold))
-                        Text("Only used in the screen filter mode: when ReShade cannot keep up, the capture size drops in steps (100 %, 90 %, 75 %) and returns when there is room again. The picture gets slightly softer and flickers briefly at each change. Not combined with half resolution. Takes effect at the next start.").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                    }
-                }.toggleStyle(.switch).tint(Theme.accent).disabled(game.captureHalfResolution)
-            }
-            Card {
-                Toggle(isOn: $game.pipeline) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Smooth frame rate for OpenGL games (about 2 frames more input delay)").font(.system(size: 15, weight: .bold))
-                        Text("Hands frames to ReShade two frames late, so the game never waits for it. Takes effect at the next start.").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                    }
-                }.toggleStyle(.switch).tint(Theme.accent)
-            }
-        }
-    }
-
-    // MARK: advanced
 
     private var advancedTab: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -357,61 +570,42 @@ struct GameDetail: View {
                     Button("Remove from list", role: .destructive, action: onRemove).buttonStyle(SoftButton(tint: Theme.bad)).disabled(busy)
                 }
             }
-            Card {
-                Text("Screen filter mode (experimental)").font(.system(size: 15, weight: .bold))
-                Text("The game starts unchanged: no copy, nothing injected. MacShade captures the game window and shows it with ReShade on top. This works for games MacShade cannot hook (Metal, Mac App Store, copy protection, Intel-only games). Costs one or two frames of delay, no depth effects. Needs the Screen Recording permission; works best in a window or borderless.").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                Toggle("Use the screen filter for this game", isOn: Binding(get: { game.captureMode }, set: { setCapture($0) })).toggleStyle(.switch).tint(Theme.accent).disabled(busy)
-                if game.captureMode {
-                    HStack(spacing: 10) {
-                        Pill(text: captureAllowed ? L("Screen Recording: allowed") : L("Screen Recording: not allowed yet"), color: captureAllowed ? Theme.good : Theme.warn)
-                        if !captureAllowed {
-                            Button("Open System Settings") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!) }.buttonStyle(SoftButton())
-                        }
-                    }
-                    if !captureAllowed { Text("Switch MacShade on in the list, then quit and reopen MacShade.").font(.system(size: 12)).foregroundStyle(Theme.muted) }
-                }
-                if game.captureMode { Text(L("In the game: %@ opens ReShade, %@ switches the effects.", game.overlayKey.label, game.effectsKey.label)).font(.system(size: 12)).foregroundStyle(Theme.muted) }
-            }
-            Card {
-                Text("Uninstall game").font(.system(size: 15, weight: .bold))
-                Label("Warning: this deletes the whole game, not only its entry in MacShade.", systemImage: "exclamationmark.triangle.fill").font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.bad)
-                Text("Moves the game, its data folders from the start parameters, the game copy and the MacShade settings for it to the Trash.").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                Button { uninstallStep = 1 } label: { Label("Uninstall game …", systemImage: "trash") }
-                    .buttonStyle(UninstallButtonStyle()).disabled(busy)
-                if let e = uninstallError { Text(e).font(.caption).foregroundStyle(Theme.bad) }
-            }
+            Button { uninstalling = true } label: { Label("Uninstall game …", systemImage: "trash") }
+                .buttonStyle(SoftButton(tint: Theme.bad)).disabled(busy)
             if hasLog { logBox }
         }
-        .alert(L("Uninstall “%@”?", game.name), isPresented: Binding(get: { uninstallStep == 1 }, set: { if !$0 && uninstallStep == 1 { uninstallStep = 0 } })) {
-            Button(L("Cancel"), role: .cancel) { uninstallStep = 0 }
-            Button(L("Continue …"), role: .destructive) { uninstallStep = 2 }
-        } message: { Text(L("The whole game will be deleted, not only removed from MacShade. These items go to the Trash:") + "\n\n" + uninstallTargets.map(\.path).joined(separator: "\n")) }
-        .alert(L("Really uninstall “%@”?", game.name), isPresented: Binding(get: { uninstallStep == 2 }, set: { if !$0 && uninstallStep == 2 { uninstallStep = 0 } })) {
-            Button(L("Cancel"), role: .cancel) { uninstallStep = 0 }
-            Button(L("Move to Trash"), role: .destructive) { uninstall() }
-        } message: { Text(L("The items above go to the Trash and the game leaves your list. You can still restore them from the Trash.")) }
     }
 
-    /// The game itself plus every existing folder named in its start parameters (e.g. `+set fs_basepath /path/to/data`), with symlinks resolved.
-    private var uninstallTargets: [URL] {
-        let fm = FileManager.default
-        var out = [URL(fileURLWithPath: game.sourcePath)]
-        for token in game.arguments.split(separator: " ").map(String.init) where token.hasPrefix("/") {
-            let u = URL(fileURLWithPath: token).resolvingSymlinksInPath()
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue, u.pathComponents.count > 2, !["/Applications", "/Users", "/Volumes", "/System", "/Library"].contains(u.path), u.path != fm.homeDirectoryForCurrentUser.path else { continue }
-            if !out.contains(u) { out.append(u) }
-        }
-        return out
+    private var reviewButton: some View {
+        Button { reviewingReport = true } label: {
+            Label("Review report", systemImage: "envelope")
+        }.buttonStyle(.link)
     }
 
-    private func uninstall() {
-        uninstallStep = 0; uninstallError = nil
-        var failed: [String] = []
-        for u in uninstallTargets + [Paths.copy(for: game), Paths.instance(for: game), Paths.banner(for: game)] where FileManager.default.fileExists(atPath: u.path) {
-            do { try FileManager.default.trashItem(at: u, resultingItemURL: nil) } catch { failed.append("\(u.lastPathComponent): \(error.localizedDescription)") }
-        }
-        if failed.isEmpty { onRemove() } else { uninstallError = failed.joined(separator: "\n") }
+    private var diagnostics: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Toggle(isOn: $game.diagnosticLogging) {
+                Label("Diagnostic logging", systemImage: "doc.text.magnifyingglass")
+            }.toggleStyle(.switch).controlSize(.small).tint(Theme.accent).disabled(busy)
+                .help(L("Record game and ReShade logs locally on launches with effects."))
+            if busy && game.diagnosticLogging {
+                Label("Recording diagnostics", systemImage: "record.circle").foregroundStyle(Theme.warn)
+            } else {
+                if game.diagnosticLogging {
+                    Text("Record game and ReShade logs locally on launches with effects.").foregroundStyle(Theme.muted)
+                } else if failed {
+                    Text("Logging is off. Enable it before the next launch with effects.").foregroundStyle(Theme.muted)
+                }
+                if let entry = launcher.reports[game.id] {
+                    Text(L("Last recorded launch") + " · " + entry.date.formatted(date: .numeric, time: .shortened))
+                        .foregroundStyle(Theme.muted)
+                    reviewButton
+                    if launcher.reportSaveFailed.contains(game.id) {
+                        Text("Log file is not writable.").foregroundStyle(Theme.warn)
+                    }
+                }
+            }
+        }.font(.callout).fixedSize(horizontal: false, vertical: true)
     }
 
     private var logBox: some View {
@@ -419,10 +613,16 @@ struct GameDetail: View {
             HStack {
                 Text("Log").font(.system(size: 15, weight: .bold))
                 Spacer()
-                Picker("", selection: $showReShadeLog) { Text("ReShade").tag(true); Text("Game").tag(false) }.pickerStyle(.segmented).frame(width: 200).labelsHidden()
+                Picker("Log", selection: $showReShadeLog) { Text("ReShade").tag(true); Text("Game").tag(false) }.pickerStyle(.segmented).frame(maxWidth: 155).labelsHidden()
             }
-            ScrollView { Text((showReShadeLog ? launcher.reshadeLog[game.id] : launcher.log[game.id]) ?? "").font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Color(hex: 0xB9C1D0)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+            let text = (showReShadeLog ? launcher.reshadeLog[game.id] : launcher.log[game.id]) ?? ""
+            ScrollView { Text(verbatim: text.isEmpty ? L("No log entries for this launch.") : text).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Color(hex: 0xB9C1D0)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                 .frame(height: 180).padding(10).background(Color(hex: 0x0B0D11), in: RoundedRectangle(cornerRadius: 10))
+            Text("Local logs may contain private information. They are not attached.").font(.caption).foregroundStyle(Theme.muted)
+            Button("Show in Finder") {
+                let file = showReShadeLog ? instance.appendingPathComponent("ReShade.log") : Paths.logs.appendingPathComponent(game.id.uuidString + ".log")
+                NSWorkspace.shared.activateFileViewerSelecting([file])
+            }.buttonStyle(.link).disabled(text.isEmpty)
         }
     }
 }

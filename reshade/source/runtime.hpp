@@ -276,6 +276,10 @@ namespace reshade
 
 		bool _effects_enabled = true;
 		bool _effects_rendered_this_frame = false;
+#ifdef __APPLE__
+		bool _macshade_technique_rendered = false;
+		int _macshade_last_state = -1;
+#endif
 		unsigned int _effects_key_data[4] = {};
 
 		std::chrono::system_clock::time_point _current_time;

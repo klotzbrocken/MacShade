@@ -4,9 +4,8 @@ import UniformTypeIdentifiers
 
 /// App-wide settings (⌘,).
 struct SettingsView: View {
-    var embedded = true
-    var showPackages: () -> Void = {}
-    var findGames: (() -> Void)? = nil   // only the embedded settings page can open the search sheet
+    let showPackages: () -> Void
+    let findGames: () -> Void
     @State private var keys = GlobalKeys.load()
     @EnvironmentObject var updates: UpdateChecker
     @State private var keysApplied = false
@@ -31,7 +30,7 @@ struct SettingsView: View {
             Card {
                 HStack {
                     Text("Language").font(.system(size: 15, weight: .bold)); Spacer()
-                    Picker("", selection: $language) {
+                    Picker("Language", selection: $language) {
                         Text("Automatic (system)").tag("auto")
                         ForEach(appLanguages, id: \.code) { Text($0.name).tag($0.code) }
                     }.labelsHidden().frame(width: 220)
@@ -55,26 +54,27 @@ struct SettingsView: View {
             Card {
                 Text("Hotkeys for all games").font(.system(size: 15, weight: .bold))
                 Text("These keys are used for new games. “Apply to all games” sets them in every game of your list.").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                KeyRecorder(title: "Open overlay", binding: $keys.overlay)
-                KeyRecorder(title: "Screenshot", binding: $keys.screenshot)
-                KeyRecorder(title: "Effects on/off", binding: $keys.effects)
+                KeyRecorder(title: "Open overlay", binding: $keys.overlay, conflicts: [keys.screenshot, keys.effects])
+                KeyRecorder(title: "Screenshot", binding: $keys.screenshot, conflicts: [keys.overlay, keys.effects])
+                KeyRecorder(title: "Effects on/off", binding: $keys.effects, conflicts: [keys.overlay, keys.screenshot])
                 HStack {
                     Button("Apply to all games") {
-                        for i in store.games.indices { store.games[i].overlayKey = keys.overlay; store.games[i].screenshotKey = keys.screenshot; store.games[i].effectsKey = keys.effects }
+                        var games = store.games
+                        for i in games.indices { games[i].overlayKey = keys.overlay; games[i].screenshotKey = keys.screenshot; games[i].effectsKey = keys.effects }
+                        store.games = games
                         keysApplied = true
                     }.buttonStyle(SoftButton(tint: Theme.accent))
+                        .disabled(store.games.isEmpty || Set([keys.overlay, keys.screenshot, keys.effects]).count != 3)
                     Button("Reset keys") { keys = GlobalKeys.Set(); keysApplied = false }.buttonStyle(SoftButton())
                     if keysApplied { Text("Applied to all games. Takes effect at the next start.").font(.caption).foregroundStyle(Theme.good) }
                 }
             }
-            .onChange(of: keys) { GlobalKeys.save($0) }
+            .onChange(of: keys) { GlobalKeys.save($0); keysApplied = false }
 
-            if let findGames {
-                Card {
-                    Text("Find games").font(.system(size: 15, weight: .bold))
-                    Text("Search your Mac for games MacShade can use and add them to the list.").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                    Button { findGames() } label: { Label("Find games …", systemImage: "magnifyingglass") }.buttonStyle(SoftButton(tint: Theme.accent))
-                }
+            Card {
+                Text("Find games").font(.system(size: 15, weight: .bold))
+                Text("Search your Mac for games MacShade can use and add them to the list.").font(.system(size: 13)).foregroundStyle(Theme.muted)
+                Button { findGames() } label: { Label("Find games …", systemImage: "magnifyingglass") }.buttonStyle(SoftButton(tint: Theme.accent))
             }
 
             Card {
@@ -109,7 +109,7 @@ struct SettingsView: View {
                 Text("Each game is copied and signed once so that ReShade can be loaded. The copies can be deleted at any time; they are made again at the next start. They can also live on an external drive (slower start, normal speed in the game).").font(.caption).foregroundStyle(Theme.muted)
             }
         }
-        .padding(embedded ? 36 : 24).frame(maxWidth: embedded ? 860 : 620, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
+        .padding(28).frame(maxWidth: 860, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.bg).foregroundStyle(Theme.text).preferredColorScheme(.dark)
         .task { await refreshUsage() }
         .confirmationDialog(L("Delete all game copies?"), isPresented: $confirmDeleteAll, titleVisibility: .visible) {
