@@ -15,6 +15,7 @@ MACSHADE_LOGGING=0 ./check off 2> status.log
 diff -u - status.log <<'EXPECTED'
 MACSHADE_STATUS Initializing ReShade
 MACSHADE_STATUS Bridge: first presentDrawable:
+MACSHADE_STATUS Bridge: first drawable present
 MACSHADE_STATUS MACSHADE_PATH=metal-sync
 MACSHADE_STATUS MACSHADE_PATH=filter-pipeline
 MACSHADE_STATUS MACSHADE_EFFECTS=active

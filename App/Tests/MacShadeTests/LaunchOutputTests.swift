@@ -3,6 +3,37 @@ import XCTest
 @testable import MacShade
 
 final class LaunchOutputTests: XCTestCase {
+    func testMetalPresentWithoutProcessingSuggestsFilterOnlyAfterDirectFailure() {
+        let failed = Phase.failed("Stopped by signal 6.")
+        for line in ["Bridge: first presentDrawable: on AGXG17GFamilyCommandBuffer (app Vulkan: 0).",
+                     "Bridge: first drawable present (Metal 4 / display link): on CAMetalDrawable."] {
+            var status = RenderStatus()
+            status.read("Initializing ReShade")
+            XCTAssertFalse(status.shouldSuggestScreenFilter(phase: failed, captureMode: false))
+            status.read(line)
+            XCTAssertTrue(status.metalPresented)
+            XCTAssertNil(status.path)
+            XCTAssertTrue(status.shouldSuggestScreenFilter(phase: failed, captureMode: false))
+            XCTAssertFalse(status.shouldSuggestScreenFilter(phase: failed, captureMode: true))
+            for phase in [Phase.idle, .preparing("Starting"), .running] {
+                XCTAssertFalse(status.shouldSuggestScreenFilter(phase: phase, captureMode: false))
+            }
+            status.read("MACSHADE_PATH=metal4-sync")
+            XCTAssertFalse(status.shouldSuggestScreenFilter(phase: failed, captureMode: false))
+        }
+    }
+
+    func testMetal4PresentSurvivesFinalLiveStatusReadWithoutClaimingProcessing() throws {
+        let stream = try LiveStatusStream()
+        let writer = stream.pipe.fileHandleForWriting
+        try writer.write(contentsOf: Data("MACSHADE_STATUS Bridge: first drawable present\n".utf8))
+        try writer.close()
+        let status = stream.snapshot(final: true)
+        XCTAssertTrue(status.metalPresented)
+        XCTAssertNil(status.path)
+        XCTAssertNil(status.effects)
+    }
+
     func testLoggingIsOptInForLegacyProfilesAndPersistsPerGame() throws {
         let data = Data(#"{"id":"626bc074-a295-47ef-a21c-ec69d3964229","name":"Game","sourcePath":"/G.app"}"#.utf8)
         var profile = try JSONDecoder().decode(Game.self, from: data)

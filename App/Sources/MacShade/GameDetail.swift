@@ -300,13 +300,17 @@ struct GameDetail: View {
 
     private var lookList: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if directUnavailable && !game.captureMode {
-                Text(info?.api == .staticVulkan ? GraphicsAPI.staticVulkan.label : L("The game has no arm64 version; ReShade is arm64 and cannot be loaded."))
-                    .font(.callout).foregroundStyle(Theme.warn)
-                Button("Use the screen filter mode") { setCapture(true) }.buttonStyle(SoftButton()).disabled(busy)
-            } else if let why = PortAdvice.incompatible(game.name), !game.captureMode {
-                Text(why).foregroundStyle(Theme.warn).font(.callout)
-                Button("Use the screen filter mode") { setCapture(true) }.buttonStyle(SoftButton()).disabled(busy)
+            if !game.captureMode {
+                let advice = PortAdvice.incompatible(game.name)
+                if directUnavailable {
+                    Text(info?.api == .staticVulkan ? GraphicsAPI.staticVulkan.label : L("The game has no arm64 version; ReShade is arm64 and cannot be loaded."))
+                        .font(.callout).foregroundStyle(Theme.warn)
+                } else if let advice {
+                    Text(advice).foregroundStyle(Theme.warn).font(.callout)
+                }
+                if directUnavailable || advice != nil || status.shouldSuggestScreenFilter(phase: phase, captureMode: game.captureMode) {
+                    Button("Use the screen filter mode") { setCapture(true) }.buttonStyle(SoftButton()).disabled(busy)
+                }
             }
             let filtered = looks.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) || $0.name.localizedCaseInsensitiveContains(search) }
             if filtered.isEmpty && !search.isEmpty { Text("No matching looks").foregroundStyle(Theme.muted) }

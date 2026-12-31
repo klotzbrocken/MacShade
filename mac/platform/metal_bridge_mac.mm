@@ -24,6 +24,16 @@ void macshade_frame_limit();
 
 namespace
 {
+	// The first nine readable frames belong to the game. Count at submission
+	// so they don't depend on a GPU callback just to present the original image.
+	constexpr unsigned warmup_frames = 9;
+	std::atomic<unsigned> s_warmup{0};
+	bool warming_up()
+	{
+		return s_warmup.load(std::memory_order_relaxed) < warmup_frames &&
+			s_warmup.fetch_add(1, std::memory_order_relaxed) < warmup_frames;
+	}
+
 	struct MetalState
 	{
 		id<MTLDevice> device = nil;
@@ -35,7 +45,7 @@ namespace
 		MTLPixelFormat format = MTLPixelFormatInvalid;
 		NSUInteger width = 0, height = 0;
 		bool failed = false;
-		unsigned frame = 0;
+		unsigned frame = warmup_frames;
 		// pipelined mode: three frames circulate (see process_pipelined)
 		IOSurfaceRef ring_surface[3] = {};
 		id<MTLTexture> ring_tex[3] = {};
@@ -51,7 +61,15 @@ namespace
 	id<MTLTexture> s_game_depth = nil;         // the largest recent depth attachment the game rendered to
 	std::mutex s_depth_mutex;
 	std::mutex s_mutex;
-	std::atomic<bool> s_sync_pending{false};
+	// Setting up our own MoltenVK surfaces can call nextDrawable on this
+	// thread. Internal requests must not query or lock the bridge again.
+	thread_local bool s_processing = false;
+	struct ProcessingScope
+	{
+		std::lock_guard<std::mutex> lock{s_mutex};
+		ProcessingScope() { s_processing = true; }
+		~ProcessingScope() { s_processing = false; }
+	};
 
 	bool bridge_enabled() { static const bool on = std::getenv("MACSHADE_DISABLE_METAL_BRIDGE") == nullptr; return on && !macshade::process_exiting.load() && !g_app_uses_vulkan; }
 
@@ -254,12 +272,10 @@ namespace
 	bool process(id<CAMetalDrawable> drawable, const char *path, void (^show)(id<MTLCommandBuffer>))
 	{
 		const auto t_start = Clock::now();
-		std::lock_guard<std::mutex> lock(s_mutex);
+		ProcessingScope scope;
 		struct Stat { Clock::time_point t; ~Stat() { note_frame(ms(t, Clock::now())); } } stat{ t_start };
 		MetalState &s = s_state;
 		if (s.failed || macshade::process_exiting.load()) return false;
-		s_sync_pending = true;
-		struct Pending { ~Pending() { s_sync_pending = s_state.output != nil; } } pending;
 		@autoreleasepool
 		{
 			// Retire the previous copy before idle, resize or any other reuse of the
@@ -272,8 +288,7 @@ namespace
 			}
 			id<MTLTexture> target = drawable.texture;
 			if (s.device == nil) { s.device = target.device; s.queue = [s.device newCommandQueue]; }
-			if (++s.frame < 10) { stat.t = Clock::now(); return false; } // let the game finish starting up
-			if (s.frame == 10) note_metal_event(MetalEvent::setup);
+			if (++s.frame == warmup_frames + 1) note_metal_event(MetalEvent::setup);
 			if (s.texture == nil || target.width != s.width || target.height != s.height || target.pixelFormat != s.format)
 			{
 				if (!setup(target)) { s.failed = true; reshade::log::message(reshade::log::level::error, "Bridge: could not set up the Metal side."); return false; }
@@ -378,9 +393,9 @@ namespace
 	void process_pipelined(id<CAMetalDrawable> drawable, void (^present)(void), void (^show)(id<MTLCommandBuffer>))
 	{
 		struct Stat { Clock::time_point t = Clock::now(); ~Stat() { note_frame(ms(t, Clock::now())); } } stat;
-		std::lock_guard<std::mutex> lock(s_mutex);
+		ProcessingScope scope;
 		MetalState &s = s_state;
-		if (s.failed) { present(); return; }
+		if (s.failed || macshade::process_exiting.load()) { present(); return; }
 		const auto fail = [&] {
 			s_depth_wanted = false;
 			s.failed = true;
@@ -390,8 +405,7 @@ namespace
 		{
 			id<MTLTexture> target = drawable.texture;
 			if (s.device == nil) { s.device = target.device; s.queue = [s.device newCommandQueue]; }
-			if (++s.frame < 10) { present(); return; }   // let the game finish starting up
-			if (s.frame == 10) note_metal_event(MetalEvent::setup);
+			if (++s.frame == warmup_frames + 1) note_metal_event(MetalEvent::setup);
 			if (s.ring_tex[0] == nil || target.width != s.width || target.height != s.height || target.pixelFormat != s.format)
 				if (!setup_ring(target, drawable)) { reshade::log::message(reshade::log::level::error, "Bridge: could not set up the Metal pipeline."); fail(); return; }
 
@@ -446,15 +460,24 @@ namespace
 	PresentDrawableFn s_orig_present = nullptr;
 	PresentAtTimeFn s_orig_present_at = nullptr, s_orig_present_after = nullptr;
 
-	/// Present `drawable` after the command buffer completed and the frame was processed.
+	// Preserve the original selector and timing on the game's command buffer
+	// for frames we won't process. Calling [drawable present] here would
+	// present before commit, while waiting for completion can delay startup.
+	bool needs_processing(id<MTLDrawable> drawable)
+	{
+		if (![drawable conformsToProtocol:@protocol(CAMetalDrawable)]) { note_metal_event(MetalEvent::other_drawable); return false; }
+		id<MTLTexture> texture = ((id<CAMetalDrawable>)drawable).texture;
+		if (texture == nil) return false;
+		if (texture.framebufferOnly) { note_metal_event(MetalEvent::framebuffer_only); return false; }
+		note_metal_event(MetalEvent::readable);
+		return !warming_up();
+	}
+
 	void present_later(id<MTLCommandBuffer> cb, id<MTLDrawable> drawable, void (^present)(void), void (^show)(id<MTLCommandBuffer>))
 	{
-		if (![drawable conformsToProtocol:@protocol(CAMetalDrawable)]) { note_metal_event(MetalEvent::other_drawable); present(); return; }
 		[cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
 			if (macshade::process_exiting.load()) { present(); return; }
 			if (completed.status != MTLCommandBufferStatusCompleted) { note_metal_event(MetalEvent::incomplete); present(); return; }
-			if (((id<CAMetalDrawable>)drawable).texture.framebufferOnly) { note_metal_event(MetalEvent::framebuffer_only); present(); return; }
-			note_metal_event(MetalEvent::readable);
 			if (pipeline_enabled()) process_pipelined((id<CAMetalDrawable>)drawable, present, show);
 			else if (!process((id<CAMetalDrawable>)drawable, "metal-sync", show)) present();
 		}];
@@ -464,43 +487,44 @@ namespace
 	bool pass_through_now()
 	{
 		static const bool allowed = std::getenv("MACSHADE_NO_PASS_THROUGH") == nullptr;
-		if (!allowed || s_sync_pending.load() || s_state.n != 0) return false;   // jobs in flight: the next processed frame drains them
+		if (s_processing) return true;
+		if (!allowed || s_warmup.load(std::memory_order_relaxed) < warmup_frames) return false;
+		// The completion thread can be setting up or resetting the bridge.
+		// Don't inspect its ring or runtime concurrently, or block the game.
+		std::unique_lock<std::mutex> lock(s_mutex, std::try_to_lock);
+		if (!lock) return false;
+		if (s_state.failed) return true;
+		if (s_state.n != 0 || s_state.output != nil) return false;
 		bool fps_only = false;
 		return macshade_bridge_is_idle(&fps_only);
 	}
 
 	const void *const kHandledKey = &kHandledKey;   // associated-object key: this drawable goes through the command-buffer path
-	void hooked_present_drawable(id self, SEL cmd, id<MTLDrawable> drawable)
+	bool pass_through_drawable(id self, id<MTLDrawable> drawable)
 	{
-		if (macshade::process_exiting.load()) return s_orig_present(self, cmd, drawable);
+		if (macshade::process_exiting.load()) return true;
 		objc_setAssociatedObject(drawable, kHandledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-		const bool pass = !bridge_enabled() || pass_through_now();
-		note_present(pass);
-		macshade_frame_limit();
 		static std::atomic_bool logged{false};
 		if (!logged.load(std::memory_order_relaxed) && !logged.exchange(true, std::memory_order_relaxed))
 			reshade::log::message(reshade::log::level::info, "Bridge: first presentDrawable: on %s (app Vulkan: %d).", class_getName(object_getClass(self)), (int)g_app_uses_vulkan);
-		if (pass) { note_frame(0); s_orig_present(self, cmd, drawable); return; }
+		const bool pass = !bridge_enabled() || pass_through_now() || !needs_processing(drawable);
+		note_present(pass);
+		macshade_frame_limit();
+		return pass;
+	}
+	void hooked_present_drawable(id self, SEL cmd, id<MTLDrawable> drawable)
+	{
+		if (pass_through_drawable(self, drawable)) return s_orig_present(self, cmd, drawable);
 		present_later(self, drawable, ^{ [drawable present]; }, ^(id<MTLCommandBuffer> out) { s_orig_present(out, @selector(presentDrawable:), drawable); });
 	}
 	void hooked_present_at(id self, SEL cmd, id<MTLDrawable> drawable, CFTimeInterval time)
 	{
-		if (macshade::process_exiting.load()) return s_orig_present_at(self, cmd, drawable, time);
-		objc_setAssociatedObject(drawable, kHandledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-		const bool pass = !bridge_enabled() || pass_through_now();
-		note_present(pass);
-		macshade_frame_limit();
-		if (pass) { s_orig_present_at(self, cmd, drawable, time); return; }
+		if (pass_through_drawable(self, drawable)) return s_orig_present_at(self, cmd, drawable, time);
 		present_later(self, drawable, ^{ [drawable presentAtTime:time]; }, ^(id<MTLCommandBuffer> out) { s_orig_present_at(out, @selector(presentDrawable:atTime:), drawable, time); });
 	}
 	void hooked_present_after(id self, SEL cmd, id<MTLDrawable> drawable, CFTimeInterval duration)
 	{
-		if (macshade::process_exiting.load()) return s_orig_present_after(self, cmd, drawable, duration);
-		objc_setAssociatedObject(drawable, kHandledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-		const bool pass = !bridge_enabled() || pass_through_now();
-		note_present(pass);
-		macshade_frame_limit();
-		if (pass) { s_orig_present_after(self, cmd, drawable, duration); return; }
+		if (pass_through_drawable(self, drawable)) return s_orig_present_after(self, cmd, drawable, duration);
 		present_later(self, drawable, ^{ [drawable presentAfterMinimumDuration:duration]; }, ^(id<MTLCommandBuffer> out) { s_orig_present_after(out, @selector(presentDrawable:afterMinimumDuration:), drawable, duration); });
 	}
 
@@ -553,7 +577,7 @@ namespace
 		CAMetalLayer *layer = d.layer;
 		if (d.texture.framebufferOnly) { layer.framebufferOnly = NO; return false; }   // this drawable cannot be read; the next ones can
 		id queue = objc_getAssociatedObject(drawable, kQueueKey);
-		if (queue == nil) return false;
+		if (queue == nil || warming_up()) return false;
 		static id<MTLSharedEvent> event = nil; static MTLSharedEventListener *listener = nil; static std::atomic<uint64_t> value{0};
 		static dispatch_once_t once;
 		dispatch_once(&once, ^{ event = [d.texture.device newSharedEvent]; listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_queue_create("macshade.bridge.present", DISPATCH_QUEUE_SERIAL)]; });

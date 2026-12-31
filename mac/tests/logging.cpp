@@ -48,6 +48,7 @@ int main(int argc, char **argv)
 		assert(!open_log_file(file, ec) && ec && !fs::exists(file));
 		message(level::info, "Initializing ReShade version '6.8' loaded from '%s'", "/Users/private");
 		message(level::info, "Bridge: first presentDrawable: on %s (app Vulkan: %d).", "secret", 0);
+		message(level::info, "Bridge: first drawable present (Metal 4 / display link): on %s.", "secret");
 		message(level::info, "MACSHADE_PATH=%s", "metal-sync");
 		message(level::info, "MACSHADE_PATH=filter-pipeline");
 		message(level::info, "MACSHADE_EFFECTS=%s", "active");

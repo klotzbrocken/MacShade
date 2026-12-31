@@ -50,6 +50,7 @@ static void send_status(std::string_view format, va_list args)
 	const char *status = nullptr;
 	if (format.find("Initializing ReShade") == 0) status = "Initializing ReShade";
 	else if (format.find("Bridge: first presentDrawable:") == 0) status = "Bridge: first presentDrawable:";
+	else if (format.find("Bridge: first drawable present") == 0) status = "Bridge: first drawable present";
 	else if (format.find("Failed to compile") == 0 || format.find("failed to compile") != format.npos ||
 	         format.find("uses unknown technique") != format.npos || format.find("failed to load effect") != format.npos)
 		status = "failed to compile";

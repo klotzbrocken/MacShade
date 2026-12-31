@@ -28,6 +28,11 @@ struct RenderStatus: Equatable {
     var shaderError = false
     private var marked = false
 
+    func shouldSuggestScreenFilter(phase: Phase, captureMode: Bool) -> Bool {
+        guard case .failed = phase else { return false }
+        return !captureMode && metalPresented && path == nil
+    }
+
     mutating func read(_ line: String) {
         if let range = line.range(of: "MACSHADE_EFFECTS="),
            let state = Effects(rawValue: String(line[range.upperBound...].prefix(while: \.isLetter))) {
@@ -35,7 +40,9 @@ struct RenderStatus: Equatable {
             shaderError = state == .error
         }
         if line.contains("Initializing ReShade") { initialized = true }
-        if line.contains("Bridge: first presentDrawable:") { metalPresented = true }
+        if line.contains("Bridge: first presentDrawable:") || line.contains("Bridge: first drawable present") {
+            metalPresented = true
+        }
         if let range = line.range(of: "MACSHADE_PATH="),
            let marker = Path(rawValue: String(line[range.upperBound...].prefix { $0.isLetter || $0.isNumber || $0 == "-" })) {
             path = marker

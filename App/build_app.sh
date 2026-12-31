@@ -37,7 +37,7 @@ cat > $A/Contents/Info.plist <<P
 <key>CFBundleExecutable</key><string>MacShade</string><key>CFBundleIdentifier</key><string>local.macshade</string>
 <key>CFBundleDevelopmentRegion</key><string>en</string><key>CFBundleLocalizations</key><array><string>en</string><string>de</string><string>fr</string><string>es</string><string>it</string><string>pt</string><string>ja</string><string>zh-Hans</string></array>
 <key>CFBundleIconFile</key><string>AppIcon</string><key>CFBundleName</key><string>MacShade</string><key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.7.0</string><key>CFBundleVersion</key><string>17</string><key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>CFBundleShortVersionString</key><string>0.7.1</string><key>CFBundleVersion</key><string>18</string><key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>SUFeedURL</key><string>https://raw.githubusercontent.com/klotzbrocken/MacShade/main/appcast.xml</string>
 <key>SUPublicEDKey</key><string>uXP0XBQgXcqjoQnLO4HA8wAZuojvKxlMTmtdyrZSt0o=</string>
